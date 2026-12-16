@@ -1,4 +1,4 @@
-import type { ProjectFileRecord } from "@/lib/types/project-data";
+import type { FileOperationOptions, ProjectFileRecord } from "@/lib/types/project-data";
 
 export type ParserType = "excel" | "docx" | "pdf" | "image";
 export type ParserStatus = "not-started" | "pending" | "parsing" | "parsed" | "failed" | "stale";
@@ -140,10 +140,9 @@ export interface ExtractionCandidate {
   confirmedEntityId?: string;
 }
 
-export interface ParseOptions {
+export interface ParseOptions extends FileOperationOptions {
   sourceId: string;
   sourceKind?: "current" | "historical";
-  signal?: AbortSignal;
 }
 
 export interface ParseResult {

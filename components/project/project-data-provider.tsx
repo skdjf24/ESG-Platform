@@ -1,6 +1,6 @@
 "use client";
 
-import { createContext, useContext, useEffect, useReducer, useState } from "react";
+import { createContext, useContext, useEffect, useReducer, useRef, useState } from "react";
 import { AlertTriangle, CheckCircle2, X } from "lucide-react";
 import type { ProjectSaveContext, ProjectStep, ReportProjectData } from "@/lib/types/project-data";
 import { createBlankProjectData } from "@/lib/project/seed";
@@ -40,7 +40,7 @@ function reducer(state: ProjectState, action: ProjectAction): ProjectState {
 
 interface ProjectDataContextValue extends ProjectState {
   editProject: (next: ReportProjectData | ((current: ReportProjectData) => ReportProjectData)) => void;
-  saveProject: (step: ProjectStep, label: string, override?: ReportProjectData, options?: Pick<ProjectSaveContext, "removeTopicId">) => Promise<boolean>;
+  saveProject: (step: ProjectStep, label: string, override?: ReportProjectData | ((current: ReportProjectData) => ReportProjectData), options?: Pick<ProjectSaveContext, "removeTopicId" | "attachment">) => Promise<boolean>;
   undo: () => void;
   redo: () => void;
   message: string;
@@ -63,17 +63,25 @@ export function ProjectDataProvider({ projectId, children }: { projectId: string
   });
   const [message, setMessage] = useState("");
   const [blocked, setBlocked] = useState(false);
+  const currentState = useRef(state);
+  const blockedRef = useRef(false);
+
+  function apply(action: ProjectAction) {
+    currentState.current = reducer(currentState.current, action);
+    dispatch(action);
+  }
   useEffect(() => {
     let active = true;
     queueMicrotask(async () => {
       try {
         const project = await projectRepository.load(projectId);
-        if (active) dispatch({ type: "loaded", project });
+        if (active) apply({ type: "loaded", project });
       } catch (error) {
         if (!active) return;
+        blockedRef.current = true;
         setBlocked(true);
         setMessage(error instanceof Error ? error.message : "项目数据读取失败，已停止本地写入。");
-        dispatch({ type: "loaded", project: createBlankProjectData(projectId) });
+        apply({ type: "loaded", project: createBlankProjectData(projectId) });
       }
     });
     return () => { active = false; };
@@ -81,46 +89,51 @@ export function ProjectDataProvider({ projectId, children }: { projectId: string
 
   useEffect(() => {
     const onBeforeUnload = (event: BeforeUnloadEvent) => {
-      if (!state.dirty) return;
+      if (!currentState.current.dirty && !currentState.current.saving) return;
       event.preventDefault();
       event.returnValue = "";
     };
     window.addEventListener("beforeunload", onBeforeUnload);
     return () => window.removeEventListener("beforeunload", onBeforeUnload);
-  }, [state.dirty]);
+  }, []);
 
   function editProject(next: ReportProjectData | ((current: ReportProjectData) => ReportProjectData)) {
-    const current = state.project;
-    dispatch({ type: "edit", project: typeof next === "function" ? next(current) : next });
+    const current = currentState.current;
+    if (current.saving) return;
+    apply({ type: "edit", project: typeof next === "function" ? next(current.project) : next });
   }
 
-  async function saveProject(step: ProjectStep, label: string, override?: ReportProjectData, options?: Pick<ProjectSaveContext, "removeTopicId">) {
-    const current = state;
-    if (!current.ready || current.saving || blocked) {
-      setMessage(blocked ? "当前存档处于保护状态，不能覆盖原数据。" : "项目数据尚未就绪，请稍后再保存。");
+  const saveProject: ProjectDataContextValue["saveProject"] = async (step, label, override, options) => {
+    const current = currentState.current;
+    if (!current.ready || current.saving || blockedRef.current) {
+      setMessage(blockedRef.current ? "当前存档处于保护状态，不能覆盖原数据。" : "项目尚未载入或正在保存，请稍后再试。");
       return false;
     }
-    dispatch({ type: "saving" });
+    apply({ type: "saving" });
     try {
-      const result = await projectRepository.save(projectId, override ?? current.project, {
+      const candidate = typeof override === "function" ? override(current.project) : override ?? current.project;
+      const result = await projectRepository.save(projectId, candidate, {
         step,
         label,
         expectedRevision: current.savedProject.revision,
         previous: current.savedProject,
         ...options,
       });
-      dispatch({ type: "saved", project: result.project });
+      apply({ type: "saved", project: result.project });
       setMessage(result.impacts.length
         ? `已保存项目数据，并识别 ${result.impacts.length} 项跨步骤影响，请在相关步骤复核。`
         : "已保存项目数据，刷新后仍可恢复。");
       return true;
     } catch (error) {
-      dispatch({ type: "save-failed" });
-      if (error instanceof ProjectStorageError && ["incompatible", "conflict"].includes(error.code)) setBlocked(true);
+      apply({ type: "save-failed" });
+      if (error instanceof ProjectStorageError && ["incompatible", "conflict"].includes(error.code)) {
+        blockedRef.current = true;
+        setBlocked(true);
+      }
       setMessage(error instanceof Error ? error.message : "项目保存失败，当前页面修改仍保留。");
       return false;
     }
-  }
+  };
 
   function acknowledgeImpact(impactId: string) {
     editProject((current) => ({ ...current, impacts: current.impacts.map((impact) => impact.id === impactId ? { ...impact, status: "已知悉" } : impact) }));
@@ -130,8 +143,8 @@ export function ProjectDataProvider({ projectId, children }: { projectId: string
     ...state,
     editProject,
     saveProject,
-    undo: () => dispatch({ type: "undo" }),
-    redo: () => dispatch({ type: "redo" }),
+    undo: () => { if (!currentState.current.saving) apply({ type: "undo" }); },
+    redo: () => { if (!currentState.current.saving) apply({ type: "redo" }); },
     message,
     setMessage,
     acknowledgeImpact,
@@ -139,7 +152,7 @@ export function ProjectDataProvider({ projectId, children }: { projectId: string
 
   return (
     <ProjectDataContext.Provider value={value}>
-      <div aria-busy={!state.ready}>{children}</div>
+      <div aria-busy={!state.ready || state.saving} inert={state.saving}>{children}</div>
       {message ? (
         <div role="status" className="fixed bottom-4 right-4 z-[90] flex max-w-md items-start gap-2 rounded-xl border border-[#cfe0d6] bg-white px-4 py-3 text-xs leading-5 text-[#405b4b] shadow-xl">
           {blocked ? <AlertTriangle className="mt-0.5 size-4 shrink-0 text-amber-600" /> : <CheckCircle2 className="mt-0.5 size-4 shrink-0 text-[#27805f]" />}

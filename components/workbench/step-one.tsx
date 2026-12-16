@@ -19,7 +19,8 @@ import {
 } from "lucide-react";
 import { frameworks } from "@/lib/data/mock-data";
 import type { ListingStatus, UploadedSource } from "@/lib/types/esg";
-import { projectFileRepository } from "@/lib/project/repository";
+import { prepareProjectFileUpload, projectFileRepository, sourceForUploadedFile } from "@/lib/project/repository";
+import { FileProgress, useFileOperation } from "@/components/project/file-operation";
 import { useProjectData } from "@/components/project/project-data-provider";
 import { Notice } from "@/components/ui/notice";
 import { SectionCard } from "@/components/ui/section-card";
@@ -27,15 +28,18 @@ import { StatusBadge } from "@/components/ui/status-badge";
 import { StepFooter } from "@/components/workbench/step-footer";
 import { StepPageHeader } from "@/components/workbench/step-page-header";
 import { DocumentParsingError, markProjectSourceNeedsReview, parseProjectFile } from "@/lib/parsing/service";
+import { fileInputAccept, fileLimitsLabel, HISTORICAL_REPORT_EXTENSIONS, validateUploadMetadata } from "@/lib/parsing/security";
 import { IndustrySelector } from "@/components/workbench/industry-selector";
 
 const fieldClass = "h-10 w-full rounded-lg border border-[#dce3df] bg-white px-3 text-[13px] text-[#29362f] outline-none transition placeholder:text-[#a0aaa4] focus:border-[#69a28b] focus:ring-2 focus:ring-[#176b52]/10";
 const listingOptions: ListingStatus[] = ["A股", "H股", "A+H", "未上市"];
 export function StepOne() {
-  const { project, editProject, saveProject, dirty, saving, setMessage } = useProjectData();
+  const { project, editProject, saveProject, dirty, ready, saving } = useProjectData();
   const historyInputRef = useRef<HTMLInputElement>(null);
   const [historyMessage, setHistoryMessage] = useState("");
   const [parsingSourceId, setParsingSourceId] = useState<string>();
+  const historyOperation = useFileOperation();
+  const historyBusy = Boolean(historyOperation.progress);
   const { enterprise, report, topics, boundary } = project;
   const listingStatus = enterprise.listingStatus;
   const selectedFrameworks = report.frameworks;
@@ -53,86 +57,66 @@ export function StepOne() {
   }
 
   async function addHistoricalReport(file: File) {
-    const extension = file.name.split(".").pop()?.toLowerCase();
-    if (extension !== "pdf" && extension !== "docx") {
-      setHistoryMessage("仅支持 PDF 或 DOCX 历史报告。");
-      return;
-    }
-    if (file.size > 25 * 1024 * 1024) {
-      setHistoryMessage("文件超过 25 MB 的安全解析上限，本地原型未创建来源记录。");
-      return;
-    }
-    const fileType: UploadedSource["fileType"] = extension === "pdf" ? "PDF" : "DOCX";
-    const size = file.size >= 1024 * 1024 ? `${(file.size / 1024 / 1024).toFixed(1)} MB` : `${Math.max(1, Math.round(file.size / 1024))} KB`;
+    if (!ready || saving) return;
+    const options = historyOperation.begin({ phase: "checking" });
+    if (!options) return;
+    setHistoryMessage("");
     try {
-      const storedFile = await projectFileRepository.save(project.projectId, file);
-      const source: UploadedSource = {
-        id: `source-history-${Date.now()}`,
-        name: file.name,
-        kind: "historical",
-        fileType,
-        fileId: storedFile.fileId,
-        mimeType: storedFile.mimeType,
-        fileStatus: "available",
-        parserStatus: "not-started",
-        size,
-        uploadedAt: new Date().toISOString().slice(0, 10),
-        uploadedBy: project.enterprise.reportingContact.name || "当前用户",
-        state: "已上传",
-      };
-      const next = {
-        ...project,
-        sources: [...project.sources, source],
-      };
-      editProject(next);
-      if (!await saveProject(1, "保存历史报告文件", next)) {
-        await projectFileRepository.delete(project.projectId, storedFile.fileId).catch(() => undefined);
+      validateUploadMetadata(file.name, file.type, file.size, HISTORICAL_REPORT_EXTENSIONS);
+      const attachment = await prepareProjectFileUpload(project.projectId, file, options);
+      options.onProgress?.({ phase: "saving-file" });
+      if (!await saveProject(1, "保存历史报告文件", (current) => ({
+        ...current,
+        sources: [...current.sources, sourceForUploadedFile(attachment, current.enterprise.reportingContact.name, "historical")],
+      }), { attachment })) {
+        setHistoryMessage("历史报告保存失败，文件和来源记录均未写入。请查看保存提示后重试。");
         return;
       }
-      setHistoryMessage("历史报告文件已保存到本地文件仓库；当前为待解析，未生成任何事实或候选。");
+      setHistoryMessage("历史报告原件和来源记录已保存。可随时开始解析。");
     } catch (error) {
-      const message = error instanceof Error ? error.message : "历史报告文件保存失败。";
-      setHistoryMessage(message);
-      setMessage(message);
+      setHistoryMessage(error instanceof Error ? error.message : "历史报告文件保存失败。");
+    } finally {
+      historyOperation.finish();
     }
   }
 
   async function parseHistoricalReport(source: UploadedSource) {
-    if (!source.fileId) return;
+    if (!source.fileId || saving) return;
+    const options = historyOperation.begin({ phase: "opening" });
+    if (!options) return;
     setParsingSourceId(source.id);
     setHistoryMessage("");
     try {
-      const result = await parseProjectFile({ projectId: project.projectId, fileId: source.fileId, sourceId: source.id, sourceKind: "historical" });
-      let base = result.parserVersionChanged ? markProjectSourceNeedsReview(project, source.id) : project;
-      base = {
-        ...base,
-        sources: base.sources.map((item) => item.id === source.id ? {
-          ...item,
-          parserStatus: "parsed" as const,
-          parserVersion: result.document.parserVersion,
-          parsedAt: result.document.parsedAt,
-          parseError: undefined,
-          candidateCount: result.candidates.length,
-          confirmedCandidateCount: result.candidates.filter((candidate) => candidate.status === "confirmed").length,
-          state: "已解析" as const,
-        } : item),
-      };
-      editProject(base);
-      await saveProject(3, "解析历史报告", base);
-      setHistoryMessage(`历史报告已在浏览器本地解析（${result.document.parserVersion}）。内容明确标记为 historical，请前往 Step 3 人工创建并确认候选。`);
+      const result = await parseProjectFile({ ...options, projectId: project.projectId, fileId: source.fileId, sourceId: source.id, sourceKind: "historical" });
+      const saved = await saveProject(3, "解析历史报告", (current) => {
+        const base = result.parserVersionChanged ? markProjectSourceNeedsReview(current, source.id) : current;
+        return {
+          ...base,
+          sources: base.sources.map((item) => item.id === source.id ? {
+            ...item,
+            parserStatus: "parsed",
+            parserVersion: result.document.parserVersion,
+            parsedAt: result.document.parsedAt,
+            parseError: undefined,
+            candidateCount: result.candidates.length,
+            confirmedCandidateCount: result.candidates.filter((candidate) => candidate.status === "confirmed").length,
+            state: "已解析",
+          } : item),
+        };
+      });
+      setHistoryMessage(saved ? "历史报告已在浏览器本地解析，可前往 Step 3 核对并人工确认候选。" : "解析结果已保存，项目来源状态未能更新。请刷新后核对。");
     } catch (error) {
       const failed = error instanceof DocumentParsingError ? error.document : undefined;
-      const next = failed ? {
-        ...project,
-        sources: project.sources.map((item) => item.id === source.id ? { ...item, parserStatus: "failed" as const, parseError: failed.error, state: "已上传" as const } : item),
-      } : project;
-      if (failed) {
-        editProject(next);
-        await saveProject(3, "记录历史报告解析失败", next);
+      if (failed && !options.signal?.aborted) {
+        await saveProject(3, "记录历史报告解析失败", (current) => ({
+          ...current,
+          sources: current.sources.map((item) => item.id === source.id ? { ...item, parserStatus: "failed", parseError: failed.error, state: "已上传" } : item),
+        }));
       }
-      setHistoryMessage(`解析失败：${error instanceof Error ? error.message : "未知错误"}。原始文件和项目数据仍保留。`);
+      setHistoryMessage(`${error instanceof Error ? error.message : "文件解析失败。"} 原始文件及来源记录已保留，可下载原件。`);
     } finally {
       setParsingSourceId(undefined);
+      historyOperation.finish();
     }
   }
 
@@ -258,7 +242,8 @@ export function StepOne() {
             <input
               ref={historyInputRef}
               type="file"
-              accept=".pdf,.docx,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+              accept={fileInputAccept(HISTORICAL_REPORT_EXTENSIONS)}
+              disabled={!ready || saving || historyBusy}
               aria-label="选择历史报告文件"
               className="sr-only"
               onChange={(event) => {
@@ -267,19 +252,19 @@ export function StepOne() {
                 event.target.value = "";
               }}
             />
-            <button type="button" onClick={() => historyInputRef.current?.click()} className="soft-grid flex w-full flex-col items-center justify-center rounded-xl border border-dashed border-[#a9c9bb] bg-[#f5faf7] px-4 py-7 text-center hover:bg-[#f0f7f3]">
+            <button type="button" disabled={!ready || saving || historyBusy} onClick={() => historyInputRef.current?.click()} className="soft-grid flex w-full flex-col items-center justify-center rounded-xl border border-dashed border-[#a9c9bb] bg-[#f5faf7] px-4 py-7 text-center hover:bg-[#f0f7f3] disabled:opacity-60">
               <span className="grid size-10 place-items-center rounded-xl bg-white text-[#176b52] shadow-sm"><UploadCloud className="size-5" /></span>
               <span className="mt-3 text-xs font-semibold text-[#33463c]">点击选择历史报告</span>
-              <span className="mt-1 text-[10px] text-[#87938d]">支持 PDF、DOCX，单个文件不超过 25 MB</span>
-              <span className="mt-2 rounded-full bg-blue-50 px-2 py-1 text-[9px] font-semibold text-blue-700">文件字节保存到本地 IndexedDB</span>
+              <span className="mt-1 text-[10px] text-[#87938d]">{fileLimitsLabel(HISTORICAL_REPORT_EXTENSIONS)}</span>
             </button>
+            {historyOperation.progress ? <FileProgress progress={historyOperation.progress} onCancel={parsingSourceId ? historyOperation.cancel : undefined} /> : null}
             {historyMessage ? <p role="status" className="mt-2 text-[10px] leading-4 text-[#66736c]">{historyMessage}</p> : null}
             <div className="mt-4 space-y-2">
               {project.sources.filter((source) => source.kind === "historical").map((report) => (
                 <div key={report.id} className="flex items-center gap-3 rounded-xl border border-[#e3e8e5] p-3">
                   <span className="grid size-9 shrink-0 place-items-center rounded-lg bg-rose-50 text-rose-600"><FileText className="size-4" /></span>
                   <div className="min-w-0 flex-1"><div className="truncate text-[11px] font-semibold text-[#38463e]">{report.name}</div><div className="mt-1 text-[9px] text-[#929c97]">{report.size} · {report.uploadedAt} · parser: {report.parserStatus ?? "metadata-only"}</div></div>
-                  {report.fileId && report.fileStatus !== "missing" ? <button type="button" aria-label={`解析历史报告 ${report.name}`} disabled={parsingSourceId === report.id} onClick={() => void parseHistoricalReport(report)} className="grid size-8 shrink-0 place-items-center rounded-lg border border-[#dce3df] text-[#176b52] hover:bg-[#f5f8f6] disabled:opacity-50">{parsingSourceId === report.id ? <LoaderCircle className="size-3.5 animate-spin" /> : <FileSearch className="size-3.5" />}</button> : null}
+                  {report.fileId && report.fileStatus !== "missing" ? <button type="button" aria-label={`解析历史报告 ${report.name}`} disabled={saving || historyBusy} onClick={() => void parseHistoricalReport(report)} className="grid size-8 shrink-0 place-items-center rounded-lg border border-[#dce3df] text-[#176b52] hover:bg-[#f5f8f6] disabled:opacity-50">{parsingSourceId === report.id ? <LoaderCircle className="size-3.5 animate-spin" /> : <FileSearch className="size-3.5" />}</button> : null}
                   {report.fileId && report.fileStatus !== "missing" ? <button type="button" aria-label={`下载历史报告 ${report.name}`} onClick={() => void downloadHistoricalReport(report.fileId!, report.name)} className="grid size-8 shrink-0 place-items-center rounded-lg border border-[#dce3df] text-[#526159] hover:bg-[#f5f8f6]"><Download className="size-3.5" /></button> : null}
                   <StatusBadge tone={report.fileStatus === "missing" ? "amber" : "green"}>{report.fileStatus === "missing" ? "文件缺失" : report.state}</StatusBadge>
                 </div>

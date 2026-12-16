@@ -253,7 +253,7 @@ async function main() {
 
     await page.getByRole("button", { name: /phase2-metrics\.xlsx/ }).click();
     await page.getByLabel("替换来源文件").setInputFiles(path.join(fixtureDir, "phase2-metrics-updated.xlsx"));
-    await page.getByText(/原始文件已替换.*旧解析快照保留为 stale/).waitFor({ timeout: 20_000 });
+    await page.getByText(/原始文件已替换.*旧解析快照和已有事实已保留/).waitFor({ timeout: 20_000 });
     project = await readProject(page, projectId);
     const staleMetric = project.facts.find((fact) => fact.id === parsedMetric.id);
     artifacts = await readParsingArtifacts(page, projectId);

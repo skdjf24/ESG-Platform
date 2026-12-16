@@ -126,7 +126,7 @@ export class ExcelParser implements DocumentParser {
   }
 
   async parse(file: Parameters<DocumentParser["parse"]>[0], options: Parameters<DocumentParser["parse"]>[1]) {
-    const { bytes } = await validateFileBytes(file);
+    const { bytes } = await validateFileBytes(file, options.signal);
     options.signal?.throwIfAborted();
     const excelJsModule = await import("exceljs");
     const workbook = new excelJsModule.default.Workbook();
@@ -138,6 +138,7 @@ export class ExcelParser implements DocumentParser {
     const tables: ParsedTable[] = [];
     let order = 0;
     let nonEmptyCells = 0;
+    let totalPreviewCells = 0;
     const documentBase = {
       projectId: file.projectId,
       fileId: file.fileId,
@@ -147,9 +148,14 @@ export class ExcelParser implements DocumentParser {
       sourceKind: options.sourceKind ?? "current",
     } as const;
 
-    workbook.eachSheet((worksheet) => {
+    for (const [index, worksheet] of workbook.worksheets.entries()) {
+      options.signal?.throwIfAborted();
       const maxRow = worksheet.rowCount;
       const maxColumn = worksheet.columnCount;
+      totalPreviewCells += maxRow * maxColumn;
+      if (totalPreviewCells > 4 * MAX_EXCEL_CELLS) {
+        throw new Error("工作表有效区域过大，已停止生成浏览器预览。请缩小表格范围或拆分文件。");
+      }
       const rows: ParsedTableCell[][] = [];
       for (let rowNumber = 1; rowNumber <= maxRow; rowNumber += 1) {
         const cells: ParsedTableCell[] = [];
@@ -195,7 +201,8 @@ export class ExcelParser implements DocumentParser {
         columnCount: maxColumn,
         locator: { fileId: file.fileId, sourceId: options.sourceId, sheet: worksheet.name, range },
       });
-    });
+      options.onProgress?.({ phase: "parsing", completed: index + 1, total: workbook.worksheets.length, unit: "张工作表" });
+    }
 
     const document: ParsedDocument = {
       ...documentBase,
