@@ -1,5 +1,6 @@
 /* eslint-disable @typescript-eslint/no-require-imports */
 const { chromium } = require("playwright");
+const assert = require("node:assert/strict");
 const { execFileSync } = require("node:child_process");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -91,12 +92,12 @@ async function main() {
       && !blank.materiality.confirmed && await confirm.isDisabled() && await points.count() === 0
       && blank.topics.every((topic) => topic.financialScore === 0 && topic.impactScore === 0 && !topic.confirmed),
     "NEW-SCOPE", "新项目默认全部 23 项，E 8 / S 9 / G 6，全部纳入、待评分和待确认");
-    await page.screenshot({ path: path.join(output, "step2-desktop.png") });
+    await page.screenshot({ path: path.join(output, "step2-desktop.png"), animations: "disabled" });
     check(await pool.getByText("交易所标准议题", { exact: true }).count() === 21
       && await pool.getByText("平台补充议题", { exact: true }).count() === 2, "SOURCE-COUNTS", "21 项交易所标准议题、2 项平台补充议题，来源逐条可见");
     await pool.getByRole("button", { name: "G 6", exact: true }).click();
     check(await pool.getByText("尽职调查", { exact: true }).isVisible() && !await pool.getByText("能源利用", { exact: true }).count(), "CATEGORY-FILTER", "分类筛选只展示该类议题，统计保持完整");
-    await page.screenshot({ path: path.join(output, "step2-governance-sources.png") });
+    await page.screenshot({ path: path.join(output, "step2-governance-sources.png"), animations: "disabled" });
     await pool.getByRole("button", { name: "全部 23", exact: true }).click();
     await pool.getByLabel("搜索议题").fill("能源 利用");
     check(await pool.getByRole("button", { name: `编辑${energyName}`, exact: true }).count() === 1
@@ -109,8 +110,8 @@ async function main() {
       pageFits: document.documentElement.scrollWidth === window.innerWidth,
     }));
     check(layout.singleLine && layout.scrolls && layout.pageFits, "NARROW-TABLE", "窄屏评分表统一 12px 单行，容器横向滚动");
-    await scoring.getByRole("heading", { name: "双重重要性评估" }).evaluate((heading) => heading.scrollIntoView({ block: "start" }));
-    await page.screenshot({ path: path.join(output, "step2-mobile-table.png") });
+    await scoring.getByRole("heading", { name: "双重重要性评估" }).evaluate((heading) => heading.scrollIntoView({ block: "center" }));
+    await page.screenshot({ path: path.join(output, "step2-mobile-table.png"), animations: "disabled" });
     await page.setViewportSize({ width: 1440, height: 1000 });
 
     await page.goto(base);
@@ -131,18 +132,20 @@ async function main() {
 
     await pool.getByRole("button", { name: "补齐标准议题", exact: true }).click();
     const preview = page.getByRole("dialog", { name: "补齐标准议题", exact: true });
+    await preview.waitFor();
     const previewEnergy = preview.getByRole("checkbox", { name: `补齐${energyName}`, exact: true });
     check(await preview.getByRole("checkbox").count() === 22
       && !await preview.getByRole("checkbox", { name: "补齐污染物排放", exact: true }).count()
-      && await preview.getByRole("row").filter({ has: previewEnergy }).getByText("能源管理", { exact: true }).isVisible()
+      && await preview.getByRole("row").filter({ has: page.getByRole("checkbox", { name: `补齐${energyName}`, exact: true }) }).getByText("能源管理", { exact: true }).isVisible()
       && !await previewEnergy.isChecked() && await preview.getByRole("checkbox", { name: `补齐${riskName}`, exact: true }).isChecked(),
     "SUPPLEMENT-PREVIEW", "同名议题排除，显示相近旧议题并留给用户勾选");
     await previewEnergy.scrollIntoViewIfNeeded();
-    await page.screenshot({ path: path.join(output, "step2-legacy-supplement.png") });
+    await page.screenshot({ path: path.join(output, "step2-legacy-supplement.png"), animations: "disabled" });
     await preview.getByRole("button", { name: "取消", exact: true }).click();
     check(isDeepStrictEqual(await readProject(page, sampleId), legacy), "CANCEL-UNCHANGED", "取消补齐后项目存档完全一致");
 
     await pool.getByRole("button", { name: "补齐标准议题", exact: true }).click();
+    await preview.waitFor();
     for (const checkbox of await preview.getByRole("checkbox").all()) {
       if (await checkbox.isChecked()) await checkbox.uncheck();
     }
@@ -157,9 +160,14 @@ async function main() {
       && energy.financialScore === 0 && supplemented.materiality.includedTopicIds.includes(energy.id)
       && !supplemented.materiality.confirmed && supplemented.materiality.reviewStatus === "待复核" && await confirm.isDisabled(),
     "SUPPLEMENT-PERSIST", "刷新后只有显式选择的两项加入评估，旧评分保留，整组结果待复核");
-    check(["dataRequirements", "sources", "facts", "writing", "reportSections"].every((key) => isDeepStrictEqual(supplemented[key], legacy[key]))
-      && isDeepStrictEqual(await readProjectFiles(page, sampleId), beforeFiles) && isDeepStrictEqual(await readProject(page, id), blank),
-    "PRESERVE-ASSOCIATIONS", "原资料关联、事实、正文及上传文件完整保留，另一项目无变化");
+    for (const key of ["dataRequirements", "facts", "writing", "reportSections"]) {
+      assert.deepEqual(supplemented[key], legacy[key], `保留旧项目 ${key}`);
+    }
+    // Loading a source fills optional parsing fields. Compare its persisted values.
+    assert.deepEqual(JSON.parse(JSON.stringify(supplemented.sources)), JSON.parse(JSON.stringify(legacy.sources)), "保留旧项目来源字段");
+    assert.deepEqual(await readProjectFiles(page, sampleId), beforeFiles, "保留旧项目原件");
+    assert.deepEqual(await readProject(page, id), blank, "独立项目存档一致");
+    check(true, "PRESERVE-ASSOCIATIONS", "原资料关联、事实、正文及上传文件完整保留，另一项目无变化");
 
     const pointCount = await points.count();
     await score(page, energyName, "4.8", "4.9");

@@ -231,7 +231,7 @@ async function main() {
     check(reviewed.materiality.confirmed && !reviewed.materiality.reviewStatus, "RECONFIRM-ASSESSMENT", "重新确认当前已评分范围后清除评估待复核");
     await openStep(page, sampleId, 4);
     await chapter.getByRole("button", { name: "编辑关联", exact: true }).click();
-    await chapter.getByRole("checkbox", { name: energyPreset.name, exact: true }).check();
+    await chapter.getByRole("checkbox", { name: `${energyPreset.category} · ${energyPreset.name}`, exact: true }).check();
     await chapter.getByRole("button", { name: "确认议题关联", exact: true }).click();
     await chapter.getByRole("button", { name: "确认议题关联", exact: true }).waitFor({ state: "hidden" });
     const relinked = await readProject(page, sampleId);
