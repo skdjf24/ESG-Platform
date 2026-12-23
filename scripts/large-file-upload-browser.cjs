@@ -22,16 +22,27 @@ function pass(test, detail) {
   console.log("PASS " + test + " " + detail);
 }
 
-async function writePdf(file, pageCount, size) {
+async function writePdf(file, pageCount, size, slowWhitespace = false) {
   const pdf = await PDFDocument.create();
   for (let number = 1; number <= pageCount; number += 1) {
     pdf.addPage().drawText("Upload regression page " + number);
   }
+  const paddingRef = size && !slowWhitespace ? pdf.context.register(pdf.context.stream(new Uint8Array(0))) : null;
   const original = Buffer.from(await pdf.save({ useObjectStreams: false }));
   if (!size) return fs.writeFile(file, original);
-  // PDF permits NULs as whitespace before the cross-reference table. A sparse
-  // gap sets the real file size without allocating the padding in Node.
   const xref = Number(/startxref\s+(\d+)/.exec(original.toString("latin1"))[1]);
+  if (paddingRef) {
+    // The last object is an unused raw stream. Its length and startxref grow
+    // to the target file's digit width, while all object offsets stay fixed.
+    const digits = String(size).length;
+    const extraDigits = (digits - 1) + (digits - String(xref).length);
+    pdf.context.assign(paddingRef, pdf.context.stream(new Uint8Array(size - original.length - extraDigits)));
+    const padded = await pdf.save({ useObjectStreams: false });
+    assert.equal(padded.byteLength, size);
+    return fs.writeFile(file, padded);
+  }
+  // PDF permits NULs as whitespace before the cross-reference table. A sparse
+  // gap reproduces a slow final text page without allocating padding in Node.
   const trailer = original.subarray(xref).toString("latin1");
   let offset = size - trailer.length;
   let tail = Buffer.from(trailer.replace(/(startxref\s+)\d+/, (_, prefix) => prefix + offset), "latin1");
@@ -154,10 +165,12 @@ async function run() {
   try {
     const pdf = path.join(tmp, "limit-200mb.pdf");
     const tooManyPages = path.join(tmp, "over-500-pages.pdf");
+    const slowPdf = path.join(tmp, "slow-whitespace.pdf");
     const docx = path.join(tmp, "limit-100mb.docx");
     const xlsx = path.join(tmp, "limit-50mb.xlsx");
     await writePdf(pdf, 500, 200 * MiB);
     await writePdf(tooManyPages, 501);
+    await writePdf(slowPdf, 500, 200 * MiB, true);
     await writeOffice(docx, "phase2-structured.docx", 100 * MiB);
     await writeOffice(xlsx, "phase2-metrics.xlsx", 50 * MiB);
 
@@ -211,6 +224,15 @@ async function run() {
     await checkStored(page, id, tooManyPages, "failed");
     pass("PDF_PAGE_LIMIT", "501 页解析被拒绝，刷新仍保留来源及原件");
 
+    await historical.setInputFiles(slowPdf);
+    await historySaved.waitFor({ timeout: 90_000 });
+    await page.getByRole("button", { name: "解析历史报告 slow-whitespace.pdf" }).click();
+    await page.getByText(/正在解析 · 496 \/ 500 页/).waitFor();
+    await page.getByRole("button", { name: "取消解析", exact: true }).click();
+    await page.getByText(/解析已取消。 原始文件及来源记录已保留/).waitFor({ timeout: 5_000 });
+    await checkStored(page, id, slowPdf, "failed");
+    pass("PDF_CANCEL", "最后一页耗时过长时可取消后台解析，原件与来源仍可用");
+
     await page.goto(reportUrl + "3");
     await beginMeasure(page);
     await collectionUpload(page, docx);
@@ -230,7 +252,7 @@ async function run() {
     await dialog.getByLabel("选择资料文件").setInputFiles(oversized);
     await dialog.getByRole("alert").filter({ hasText: /XLSX 单文件上限为 50 MB/ }).waitFor();
     await dialog.getByRole("button", { name: "关闭" }).click();
-    assert.equal((await projectFiles(page, id)).length, 4);
+    assert.equal((await projectFiles(page, id)).length, 5);
     pass("SIZE_REJECTION", "超过 XLSX 上限 1 字节即拒绝，未留孤立文件");
 
     await page.getByRole("button", { name: /解析结果 \/ 候选确认/ }).click();
@@ -257,7 +279,7 @@ async function run() {
     });
     await historical.setInputFiles(sample);
     await page.getByText(/本地存储剩余空间不足/).waitFor();
-    assert.equal((await projectFiles(page, id)).length, 4);
+    assert.equal((await projectFiles(page, id)).length, 5);
     await page.evaluate(() => { delete navigator.storage.estimate; });
     pass("QUOTA_REJECTION", "模拟空间不足时明确提示，未写入原件或来源");
 
@@ -268,9 +290,9 @@ async function run() {
     }, null, id);
     await historical.setInputFiles(sample);
     await page.getByText(/项目已在另一个页面更新/).waitFor();
-    assert.equal((await projectFiles(page, id)).length, 4);
+    assert.equal((await projectFiles(page, id)).length, 5);
     const after = await readProject(page, id);
-    assert.equal(after.sources.length, 4);
+    assert.equal(after.sources.length, 5);
     assert.equal(after.boundary.note, "并发验收保留字段");
     assert.deepEqual(after.enterprise, existing.enterprise);
     assert.deepEqual(after.writing, existing.writing);

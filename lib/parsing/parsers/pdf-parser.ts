@@ -1,7 +1,7 @@
 import { stableHash } from "@/lib/parsing/candidate-utils";
 import { MAX_PDF_PAGES, validateFileHeader, validateUploadMetadata } from "@/lib/parsing/security";
 import type { DocumentParser, ParsedBlock, ParsedDocument } from "@/lib/types/parsing";
-import type { PDFPageProxy } from "pdfjs-dist";
+import type { PDFDocumentLoadingTask, PDFPageProxy } from "pdfjs-dist";
 
 const PDF_PAGE_BATCH = 8;
 const MAX_PDF_PAGE_ITEMS = 32_768;
@@ -82,23 +82,20 @@ export class PdfParser implements DocumentParser {
     await validateFileHeader(file.blob, "pdf");
     options.signal?.throwIfAborted();
     const pdfjs = await import("pdfjs-dist/legacy/build/pdf.mjs");
-    if (typeof window !== "undefined") {
-      pdfjs.GlobalWorkerOptions.workerSrc = new URL("pdfjs-dist/legacy/build/pdf.worker.min.mjs", import.meta.url).toString();
-    }
-    let rangeError: Error | undefined;
+    options.signal?.throwIfAborted();
+    const controller = new AbortController();
+    const { signal } = controller;
     let closed = false;
     class BlobRange extends pdfjs.PDFDataRangeTransport {
       requestDataRange(begin: number, end: number) {
         if (end - begin > MAX_PDF_RANGE_BYTES) {
-          rangeError = new Error("PDF 需要一次读取过多数据，请优化 PDF 或拆分文件后再试。");
-          void destroy().catch(() => undefined);
+          controller.abort(new Error("PDF 需要一次读取过多数据，请优化 PDF 或拆分文件后再试。"));
           return;
         }
         void file.blob.slice(begin, end).arrayBuffer().then((buffer) => {
           if (!closed) this.onDataRange(begin, new Uint8Array(buffer));
         }).catch(() => {
-          rangeError = new Error("无法读取 PDF 的部分字节，请检查本地文件。");
-          void destroy().catch(() => undefined);
+          controller.abort(new Error("无法读取 PDF 的部分字节，请检查本地文件。"));
         });
       }
       abort() {
@@ -106,53 +103,73 @@ export class PdfParser implements DocumentParser {
       }
     }
     const range = new BlobRange(file.blob.size, new Uint8Array(0), true);
-    const loadingTask = pdfjs.getDocument({ range, disableAutoFetch: true, disableStream: true, isEvalSupported: false, useSystemFonts: true });
-    let destroying: Promise<void> | undefined;
-    const destroy = () => destroying ??= loadingTask.destroy();
-    const onAbort = () => { void destroy().catch(() => undefined); };
+    const port = typeof window === "undefined" ? undefined : new Worker(
+      new URL("pdfjs-dist/legacy/build/pdf.worker.min.mjs", import.meta.url).toString(), { type: "module" },
+    );
+    const interrupted = new Promise<never>((_, reject) => {
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+    });
+    const onAbort = () => controller.abort(options.signal?.reason);
     options.signal?.addEventListener("abort", onAbort, { once: true });
+    port?.addEventListener("error", () => controller.abort(new Error("PDF 后台解析器启动或运行失败。")), { once: true });
     if (options.signal?.aborted) onAbort();
+    let worker: ReturnType<typeof pdfjs.PDFWorker.fromPort> | undefined;
+    let loadingTask: PDFDocumentLoadingTask | undefined;
+    try {
+      worker = port && pdfjs.PDFWorker.fromPort({ port });
+      loadingTask = pdfjs.getDocument({ worker, range, disableAutoFetch: true, disableStream: true, isEvalSupported: false, useSystemFonts: true });
+      return await Promise.race([this.extract(loadingTask, file, { ...options, signal }), interrupted]);
+    } finally {
+      options.signal?.removeEventListener("abort", onAbort);
+      range.abort();
+      if (port) {
+        // An overloaded PDF worker may never acknowledge a graceful shutdown.
+        worker?.destroy();
+        port.terminate();
+      } else if (loadingTask) {
+        const cleanup = loadingTask.destroy().catch(() => undefined);
+        if (!signal.aborted) await cleanup;
+      }
+    }
+  }
+
+  private async extract(
+    loadingTask: PDFDocumentLoadingTask,
+    file: Parameters<DocumentParser["parse"]>[0],
+    options: Parameters<DocumentParser["parse"]>[1],
+  ) {
     const now = new Date().toISOString();
     const parsedDocumentId = `parsed-${file.fileId}-${file.checksum.slice(0, 12)}`;
     const blocks: ParsedBlock[] = [];
     let totalTextLength = 0;
-    let pageCount = 0;
-    try {
-      const pdf = await loadingTask.promise;
-      pageCount = pdf.numPages;
-      if (pageCount > MAX_PDF_PAGES) throw new Error(`PDF 共 ${pageCount} 页，超过 ${MAX_PDF_PAGES} 页解析上限，请拆分后重试。`);
-      options.onProgress?.({ phase: "parsing", completed: 0, total: pageCount, unit: "页" });
-      for (let pageNumber = 1; pageNumber <= pageCount; pageNumber += 1) {
-        options.signal?.throwIfAborted();
-        const page = await pdf.getPage(pageNumber);
-        try {
-          const lines = await readPageText(page, options.signal);
-          const text = lines.join("\n");
-          totalTextLength += text.length;
-          if (totalTextLength > MAX_PDF_TEXT) throw new Error("PDF 文本总量超出浏览器解析能力，请拆分文件后再试。");
-          blocks.push({
-            blockId: `block-${stableHash(`${parsedDocumentId}|page|${pageNumber}|${text}`)}`,
-            kind: "page-text",
-            order: pageNumber - 1,
-            text,
-            page: pageNumber,
-            lineCount: lines.length,
-            locator: { fileId: file.fileId, sourceId: options.sourceId, page: pageNumber },
-          });
-        } finally {
-          page.cleanup();
-        }
-        if (pageNumber % PDF_PAGE_BATCH === 0 || pageNumber === pageCount) {
-          options.onProgress?.({ phase: "parsing", completed: pageNumber, total: pageCount, unit: "页" });
-          if (pageNumber < pageCount) await new Promise<void>((resolve) => setTimeout(resolve, 0));
-        }
-      }
-    } catch (error) {
+    const pdf = await loadingTask.promise;
+    const pageCount = pdf.numPages;
+    if (pageCount > MAX_PDF_PAGES) throw new Error(`PDF 共 ${pageCount} 页，超过 ${MAX_PDF_PAGES} 页解析上限，请拆分后重试。`);
+    options.onProgress?.({ phase: "parsing", completed: 0, total: pageCount, unit: "页" });
+    for (let pageNumber = 1; pageNumber <= pageCount; pageNumber += 1) {
       options.signal?.throwIfAborted();
-      throw rangeError ?? error;
-    } finally {
-      options.signal?.removeEventListener("abort", onAbort);
-      await destroy().catch(() => undefined);
+      const page = await pdf.getPage(pageNumber);
+      try {
+        const lines = await readPageText(page, options.signal);
+        const text = lines.join("\n");
+        totalTextLength += text.length;
+        if (totalTextLength > MAX_PDF_TEXT) throw new Error("PDF 文本总量超出浏览器解析能力，请拆分文件后再试。");
+        blocks.push({
+          blockId: `block-${stableHash(`${parsedDocumentId}|page|${pageNumber}|${text}`)}`,
+          kind: "page-text",
+          order: pageNumber - 1,
+          text,
+          page: pageNumber,
+          lineCount: lines.length,
+          locator: { fileId: file.fileId, sourceId: options.sourceId, page: pageNumber },
+        });
+      } finally {
+        page.cleanup();
+      }
+      if (pageNumber % PDF_PAGE_BATCH === 0 || pageNumber === pageCount) {
+        options.onProgress?.({ phase: "parsing", completed: pageNumber, total: pageCount, unit: "页" });
+        if (pageNumber < pageCount) await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      }
     }
     const scanSuspected = totalTextLength < Math.max(10, pageCount * 5);
     const parsed: ParsedDocument = {
