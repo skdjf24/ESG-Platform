@@ -75,9 +75,10 @@ export class DocxParser implements DocumentParser {
   }
 
   async parse(file: Parameters<DocumentParser["parse"]>[0], options: Parameters<DocumentParser["parse"]>[1]) {
-    const { bytes } = await validateFileBytes(file);
+    const { bytes } = await validateFileBytes(file, options.signal);
     options.signal?.throwIfAborted();
-    const archive = unzipSync(bytes);
+    options.onProgress?.({ phase: "parsing" });
+    const archive = unzipSync(bytes, { filter: ({ name }) => name === "word/document.xml" || name === "word/styles.xml" });
     const documentXml = archive["word/document.xml"];
     if (!documentXml) throw new Error("DOCX 缺少 word/document.xml，文件可能已损坏。");
     const document = new DOMParser().parseFromString(strFromU8(documentXml), "application/xml");

@@ -24,6 +24,8 @@
     "test:phase1:browser": "node scripts/phase1-local-persistence-regression.cjs",
     "test:phase2": "node --import tsx scripts/phase2-document-parsing-regression.ts",
     "test:phase2:browser": "node scripts/phase2-document-parsing-browser.cjs",
+    "test:upload-limits": "node --import tsx --test --test-isolation=none scripts/large-file-upload.test.ts",
+    "test:upload-limits:browser": "node scripts/large-file-upload-browser.cjs",
     "test:phase3": "node --import tsx scripts/phase3-ai-regression.ts",
     "test:phase4": "node --import tsx scripts/phase4-export-regression.ts",
     "test:public-preview": "node scripts/public-preview-smoke.cjs",
@@ -33,6 +35,7 @@
   },
   "dependencies": {
     "@fontsource/noto-sans-sc": "^5.2.8",
+    "@noble/hashes": "2.0.1",
     "@xmldom/xmldom": "0.9.12",
     "exceljs": "4.4.0",
     "fflate": "0.8.3",

@@ -159,6 +159,7 @@ export interface ProjectSaveContext {
   expectedRevision: number;
   previous: ReportProjectData;
   removeTopicId?: string;
+  attachment?: ProjectFileRecord;
 }
 
 export interface ProjectSaveResult {
@@ -214,14 +215,24 @@ export interface ProjectFileRecord {
   blob: Blob;
 }
 
+export type FileOperationProgress =
+  | { phase: "checking" | "saving-file" | "opening" | "saving-result" }
+  | { phase: "reading"; completed: number; total: number }
+  | { phase: "parsing"; completed?: number; total?: number; unit?: "页" | "张工作表" };
+
+export interface FileOperationOptions {
+  signal?: AbortSignal;
+  onProgress?: (progress: FileOperationProgress) => void;
+}
+
 export interface ProjectFileRepository {
-  save(projectId: string, file: File | Blob, name?: string): Promise<ProjectFileRecord>;
+  save(projectId: string, file: File | Blob, name?: string, options?: FileOperationOptions): Promise<ProjectFileRecord>;
   get(projectId: string, fileId: string): Promise<ProjectFileRecord | null>;
   list(projectId: string): Promise<ProjectFileRecord[]>;
   delete(projectId: string, fileId: string): Promise<void>;
   import(record: ProjectFileRecord): Promise<ProjectFileRecord>;
-  updateParsingState(projectId: string, fileId: string, patch: Partial<Pick<ProjectFileRecord, "parserStatus" | "parserVersion" | "parsedAt" | "parseError">>): Promise<ProjectFileRecord>;
-  replace(projectId: string, fileId: string, file: File | Blob, name?: string): Promise<ProjectFileRecord>;
+  updateParsingState(projectId: string, fileId: string, patch: Partial<Pick<ProjectFileRecord, "parserStatus" | "parserVersion" | "parsedAt" | "parseError">>, expectedRevision?: number): Promise<ProjectFileRecord>;
+  replace(projectId: string, fileId: string, file: File | Blob, name?: string, options?: FileOperationOptions): Promise<ProjectFileRecord>;
 }
 
 export interface RequirementDecisionUpdate {

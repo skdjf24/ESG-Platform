@@ -1,6 +1,8 @@
 import { normalizeCollectionWorkflow } from "@/lib/project/workflow";
+import type { UploadedSource } from "@/lib/types/esg";
 import type {
   CreateProjectInput,
+  FileOperationOptions,
   ProjectFileRecord,
   ProjectFileRepository,
   ProjectSaveContext,
@@ -15,7 +17,7 @@ import { parseStoredDocument, validateWritingDocument } from "@/lib/writing/docu
 import { ensurePresentationState, isCompatiblePresentationState } from "@/lib/presentation/state";
 import { ensureQualityState, isCompatibleQualityState } from "@/lib/quality/state";
 import { ensureFinalizationState, isFinalizationState } from "@/lib/finalization/state";
-import { checksumBlob, validateUploadMetadata } from "@/lib/parsing/security";
+import { checksumBlob, fileExtension, formatFileSize, validateUploadMetadata } from "@/lib/parsing/security";
 import {
   ensureStorageCapacity,
   FILE_STORE,
@@ -48,6 +50,45 @@ export class ProjectStorageError extends Error {
     super(message);
     this.name = "ProjectStorageError";
   }
+}
+
+function rethrowStorageError(error: unknown): never {
+  if (error instanceof Error && error.name === "QuotaExceededError") {
+    throw new ProjectStorageError("too-large", "浏览器本地存储空间不足，保存未完成。请释放空间后重试。");
+  }
+  throw error;
+}
+
+export async function prepareProjectFileUpload(
+  projectId: string, blob: Blob, options: FileOperationOptions & { name?: string } = {},
+): Promise<ProjectFileRecord> {
+  options.onProgress?.({ phase: "checking" });
+  options.signal?.throwIfAborted();
+  const name = options.name ?? (blob instanceof File ? blob.name : "unnamed-file");
+  const mimeType = blob.type || "application/octet-stream";
+  validateUploadMetadata(name, mimeType, blob.size);
+  await ensureStorageCapacity(blob.size);
+  await requestPersistentStorage();
+  const checksum = await checksumBlob(blob, options);
+  const now = new Date().toISOString();
+  return {
+    fileId: crypto.randomUUID(), projectId, name, mimeType, size: blob.size, checksum,
+    createdAt: now, updatedAt: now, revision: 1, parserStatus: "not-started", blob,
+  };
+}
+
+export function sourceForUploadedFile(
+  file: ProjectFileRecord, uploadedBy: string, kind: "file" | "historical", materialId?: string,
+): UploadedSource {
+  const extension = fileExtension(file.name);
+  return {
+    id: `source-${kind === "historical" ? "history" : "user"}-${file.fileId}`,
+    kind, materialId, name: file.name,
+    fileType: extension === "pdf" ? "PDF" : extension === "docx" ? "DOCX" : "XLSX",
+    fileId: file.fileId, mimeType: file.mimeType, fileStatus: "available", parserStatus: "not-started",
+    size: formatFileSize(file.size), uploadedAt: file.createdAt.slice(0, 10), uploadedBy: uploadedBy || "当前用户",
+    state: "已上传",
+  };
 }
 
 export function projectStorageKey(projectId: string) {
@@ -360,10 +401,14 @@ export class IndexedDbReportProjectRepository implements ReportProjectRepository
     if (containsBinaryPayload(candidate)) throw new ProjectStorageError("binary-payload", "结构化项目数据包含文件二进制内容；文件必须写入独立文件仓库。");
     if (context.removeTopicId !== undefined && context.step !== 2) throw new ProjectStorageError("incompatible", "只能在 Step 2 删除议题。");
     const synchronized = synchronizeProjectData(context.previous, candidate, context.step, context.removeTopicId);
+    const { attachment } = context;
+    if (attachment && (attachment.projectId !== projectId || !synchronized.project.sources.some((source) => source.fileId === attachment.fileId))) {
+      throw new ProjectStorageError("incompatible", "文件未关联到当前项目的来源记录，保存已中止。");
+    }
     const serializedBytes = new TextEncoder().encode(JSON.stringify(synchronized.project)).byteLength;
-    await ensureStorageCapacity(serializedBytes);
+    await ensureStorageCapacity(serializedBytes + (attachment?.size ?? 0));
     const database = await openProjectDatabase();
-    const transaction = database.transaction(PROJECT_STORE, "readwrite");
+    const transaction = database.transaction(attachment ? [PROJECT_STORE, FILE_STORE] : PROJECT_STORE, "readwrite");
     const store = transaction.objectStore(PROJECT_STORE);
     const stored = await requestResult(store.get(projectId)) as StoredProjectRecord | undefined;
     if (!stored) {
@@ -382,8 +427,10 @@ export class IndexedDbReportProjectRepository implements ReportProjectRepository
       updatedAt: savedAt,
       report: { ...synchronized.project.report, updatedAt: savedAt.slice(0, 16).replace("T", " ") },
     };
+    // An upload becomes visible only once the source and original Blob both commit.
+    if (attachment) transaction.objectStore(FILE_STORE).add(attachment);
     store.put(recordFor(project));
-    await transactionDone(transaction);
+    await transactionDone(transaction).catch(rethrowStorageError);
     announceProjectChange(projectId, project.revision);
     return { project, impacts: synchronized.impacts };
   }
@@ -410,25 +457,9 @@ export class IndexedDbReportProjectRepository implements ReportProjectRepository
 }
 
 export class IndexedDbProjectFileRepository implements ProjectFileRepository {
-  async save(projectId: string, file: File | Blob, name?: string): Promise<ProjectFileRecord> {
-    const resolvedName = name ?? (typeof File !== "undefined" && file instanceof File ? file.name : "unnamed-file");
-    validateUploadMetadata(resolvedName, file.type || "application/octet-stream", file.size);
-    await ensureStorageCapacity(file.size);
-    await requestPersistentStorage();
-    const now = new Date().toISOString();
-    const record: ProjectFileRecord = {
-      fileId: crypto.randomUUID(),
-      projectId,
-      name: resolvedName,
-      mimeType: file.type || "application/octet-stream",
-      size: file.size,
-      createdAt: now,
-      updatedAt: now,
-      checksum: await checksumBlob(file),
-      revision: 1,
-      parserStatus: "not-started",
-      blob: file,
-    };
+  async save(projectId: string, file: File | Blob, name?: string, options?: FileOperationOptions): Promise<ProjectFileRecord> {
+    const record = await prepareProjectFileUpload(projectId, file, { ...options, name });
+    options?.onProgress?.({ phase: "saving-file" });
     const database = await openProjectDatabase();
     const transaction = database.transaction([PROJECT_STORE, FILE_STORE], "readwrite");
     const projectKey = await requestResult(transaction.objectStore(PROJECT_STORE).getKey(projectId));
@@ -437,7 +468,7 @@ export class IndexedDbProjectFileRepository implements ProjectFileRepository {
       throw new ProjectStorageError("not-found", "项目不存在，未保存文件字节。请先创建或打开有效项目。");
     }
     transaction.objectStore(FILE_STORE).add(record);
-    await transactionDone(transaction);
+    await transactionDone(transaction).catch(rethrowStorageError);
     return record;
   }
 
@@ -483,7 +514,7 @@ export class IndexedDbProjectFileRepository implements ProjectFileRepository {
     await transactionDone(transaction);
   }
 
-  async updateParsingState(projectId: string, fileId: string, patch: Partial<Pick<ProjectFileRecord, "parserStatus" | "parserVersion" | "parsedAt" | "parseError">>) {
+  async updateParsingState(projectId: string, fileId: string, patch: Partial<Pick<ProjectFileRecord, "parserStatus" | "parserVersion" | "parsedAt" | "parseError">>, expectedRevision?: number) {
     const database = await openProjectDatabase();
     const transaction = database.transaction(FILE_STORE, "readwrite");
     const store = transaction.objectStore(FILE_STORE);
@@ -492,27 +523,29 @@ export class IndexedDbProjectFileRepository implements ProjectFileRepository {
       transaction.abort();
       throw new ProjectStorageError("not-found", "解析文件不存在或不属于当前项目。");
     }
+    if (expectedRevision !== undefined && record.revision !== expectedRevision) {
+      transaction.abort();
+      throw new ProjectStorageError("conflict", "原始文件已替换，请选择最新文件重新解析。");
+    }
     const next = { ...record, ...patch, updatedAt: new Date().toISOString() } satisfies ProjectFileRecord;
     store.put(next);
     await transactionDone(transaction);
     return next;
   }
 
-  async replace(projectId: string, fileId: string, file: File | Blob, name?: string) {
+  async replace(projectId: string, fileId: string, file: File | Blob, name?: string, options?: FileOperationOptions) {
     const current = await this.get(projectId, fileId);
     if (!current) throw new ProjectStorageError("not-found", "要替换的来源文件不存在。");
-    const resolvedName = name ?? (typeof File !== "undefined" && file instanceof File ? file.name : current.name);
-    validateUploadMetadata(resolvedName, file.type || "application/octet-stream", file.size);
-    await ensureStorageCapacity(file.size);
-    const checksum = await checksumBlob(file);
-    if (checksum === current.checksum) return current;
+    const resolvedName = name ?? (file instanceof File ? file.name : current.name);
+    const prepared = await prepareProjectFileUpload(projectId, file, { ...options, name: resolvedName });
+    if (prepared.checksum === current.checksum) return current;
     const next: ProjectFileRecord = {
       ...current,
       name: resolvedName,
       mimeType: file.type || "application/octet-stream",
       size: file.size,
       updatedAt: new Date().toISOString(),
-      checksum,
+      checksum: prepared.checksum,
       revision: current.revision + 1,
       parserStatus: "stale",
       parserVersion: undefined,
@@ -522,8 +555,15 @@ export class IndexedDbProjectFileRepository implements ProjectFileRepository {
     };
     const database = await openProjectDatabase();
     const transaction = database.transaction(FILE_STORE, "readwrite");
-    transaction.objectStore(FILE_STORE).put(next);
-    await transactionDone(transaction);
+    const store = transaction.objectStore(FILE_STORE);
+    const latest = await requestResult(store.get(fileId)) as ProjectFileRecord | undefined;
+    if (!latest || latest.projectId !== projectId || latest.revision !== current.revision) {
+      transaction.abort();
+      throw new ProjectStorageError("conflict", "原始文件已被更新或移除，未覆盖其他修改。");
+    }
+    options?.onProgress?.({ phase: "saving-file" });
+    store.put(next);
+    await transactionDone(transaction).catch(rethrowStorageError);
     return next;
   }
 }

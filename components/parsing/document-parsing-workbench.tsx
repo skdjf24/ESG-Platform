@@ -20,11 +20,13 @@ import { candidateFromBlock, formatLocator } from "@/lib/parsing/candidate-utils
 import { applyCandidateConfirmation, rejectCandidate, type CandidateConfirmationDraft } from "@/lib/parsing/confirmation";
 import { extractionCandidateRepository, parsedDocumentRepository } from "@/lib/parsing/repository";
 import { DocumentParsingError, markProjectSourceNeedsReview, parseProjectFile, replaceProjectSourceFile } from "@/lib/parsing/service";
+import { fileInputAccept, formatFileSize, MATERIAL_FILE_EXTENSIONS, validateUploadMetadata } from "@/lib/parsing/security";
 import { projectFileRepository } from "@/lib/project/repository";
 import type { UploadedSource } from "@/lib/types/esg";
 import type { ExtractionCandidate, ParsedBlock, ParsedDocument, ParserStatus } from "@/lib/types/parsing";
 import type { ProjectFileRecord, ReportProjectData } from "@/lib/types/project-data";
 import { useProjectData } from "@/components/project/project-data-provider";
+import { FileProgress, useFileOperation } from "@/components/project/file-operation";
 import { Notice } from "@/components/ui/notice";
 import { StatusBadge } from "@/components/ui/status-badge";
 
@@ -54,10 +56,6 @@ function fileTypeFor(name: string): UploadedSource["fileType"] {
   return "XLSX";
 }
 
-function displaySize(size: number) {
-  return size >= 1024 * 1024 ? `${(size / 1024 / 1024).toFixed(1)} MB` : `${Math.max(1, Math.round(size / 1024))} KB`;
-}
-
 function updateSourceFromDocument(project: ReportProjectData, document: ParsedDocument, candidates: ExtractionCandidate[]) {
   return {
     ...project,
@@ -79,7 +77,7 @@ function SourceIcon({ type }: { type: UploadedSource["fileType"] }) {
 }
 
 export function DocumentParsingWorkbench({ initialSourceId }: { initialSourceId?: string }) {
-  const { project, editProject, saveProject, setMessage } = useProjectData();
+  const { project, editProject, saveProject, setMessage, saving } = useProjectData();
   const [documents, setDocuments] = useState<ParsedDocument[]>([]);
   const [candidates, setCandidates] = useState<ExtractionCandidate[]>([]);
   const [files, setFiles] = useState<ProjectFileRecord[]>([]);
@@ -90,6 +88,7 @@ export function DocumentParsingWorkbench({ initialSourceId }: { initialSourceId?
   const [draft, setDraft] = useState<CandidateConfirmationDraft | null>(null);
   const [busyFileId, setBusyFileId] = useState<string>();
   const [workbenchError, setWorkbenchError] = useState("");
+  const fileOperation = useFileOperation();
   const replaceInputRef = useRef<HTMLInputElement>(null);
 
   const sources = project.sources.filter((source) => source.fileId);
@@ -143,33 +142,36 @@ export function DocumentParsingWorkbench({ initialSourceId }: { initialSourceId?
   }
 
   async function runParse() {
-    if (!selectedSource?.fileId) return;
+    if (!selectedSource?.fileId || saving) return;
+    const options = fileOperation.begin({ phase: "opening" });
+    if (!options) return;
     setBusyFileId(selectedSource.fileId);
     setWorkbenchError("");
     try {
       const outcome = await parseProjectFile({
+        ...options,
         projectId: project.projectId,
         fileId: selectedSource.fileId,
         sourceId: selectedSource.id,
         sourceKind: selectedSource.kind === "historical" ? "historical" : "current",
       });
-      let base = outcome.parserVersionChanged ? markProjectSourceNeedsReview(project, selectedSource.id) : project;
-      base = updateSourceFromDocument(base, outcome.document, outcome.candidates);
-      editProject(base);
-      await saveProject(3, outcome.parserVersionChanged ? "重新解析并标记来源复核" : "保存文件解析结果", base);
-      setMessage(`已使用 ${outcome.document.parserVersion} 在浏览器本地解析；生成 ${outcome.candidates.length} 条规则候选，尚未自动入库。`);
+      const saved = await saveProject(3, outcome.parserVersionChanged ? "重新解析并标记来源复核" : "保存文件解析结果", (current) => {
+        const base = outcome.parserVersionChanged ? markProjectSourceNeedsReview(current, selectedSource.id) : current;
+        return updateSourceFromDocument(base, outcome.document, outcome.candidates);
+      });
+      if (saved) setMessage(`已使用 ${outcome.document.parserVersion} 在浏览器本地解析，生成 ${outcome.candidates.length} 条待人工确认的候选。`);
+      else setWorkbenchError("解析结果已保存，但项目来源状态未能更新。请刷新后核对。");
     } catch (error) {
       const documentError = error instanceof DocumentParsingError ? error.document : undefined;
       const message = error instanceof Error ? error.message : "文件解析失败。";
-      if (documentError) {
-        const next = updateSourceFromDocument(project, documentError, fileCandidates);
-        editProject(next);
-        await saveProject(3, "记录文件解析失败", next);
+      if (documentError && !options.signal?.aborted) {
+        await saveProject(3, "记录文件解析失败", (current) => updateSourceFromDocument(current, documentError, fileCandidates));
       }
-      setWorkbenchError(message);
+      setWorkbenchError(selectedFile ? `${message} 原始文件及来源记录已保留，可下载原件。` : message);
     } finally {
-      await refreshArtifacts();
+      await refreshArtifacts().catch(() => undefined);
       setBusyFileId(undefined);
+      fileOperation.finish();
     }
   }
 
@@ -216,36 +218,41 @@ export function DocumentParsingWorkbench({ initialSourceId }: { initialSourceId?
   }
 
   async function replaceFile(file: File) {
-    if (!selectedSource?.fileId) return;
+    if (!selectedSource?.fileId || saving) return;
+    const options = fileOperation.begin({ phase: "checking" });
+    if (!options) return;
     setBusyFileId(selectedSource.fileId);
     setWorkbenchError("");
     try {
-      const result = await replaceProjectSourceFile({ projectId: project.projectId, fileId: selectedSource.fileId, sourceId: selectedSource.id, file });
+      validateUploadMetadata(file.name, file.type, file.size, selectedSource.kind === "historical" ? ["pdf", "docx"] : MATERIAL_FILE_EXTENSIONS);
+      const result = await replaceProjectSourceFile({ ...options, projectId: project.projectId, fileId: selectedSource.fileId, sourceId: selectedSource.id, file });
       if (!result.changed) {
         setMessage("新文件校验和与现有文件一致，未创建伪版本或重复候选。");
         return;
       }
-      const base = markProjectSourceNeedsReview(project, selectedSource.id);
-      const next = {
-        ...base,
-        sources: base.sources.map((source) => source.id === selectedSource.id ? {
-          ...source,
-          name: file.name,
-          fileType: fileTypeFor(file.name),
-          mimeType: file.type,
-          size: displaySize(file.size),
-          parserStatus: "stale" as const,
-          candidateCount: fileCandidates.length,
-        } : source),
-      };
-      editProject(next);
-      await saveProject(3, "替换原始资料并标记下游复核", next);
+      const saved = await saveProject(3, "替换原始资料并标记下游复核", (current) => {
+        const base = markProjectSourceNeedsReview(current, selectedSource.id);
+        return {
+          ...base,
+          sources: base.sources.map((source) => source.id === selectedSource.id ? {
+            ...source,
+            name: result.file.name,
+            fileType: fileTypeFor(result.file.name),
+            mimeType: result.file.mimeType,
+            size: formatFileSize(result.file.size),
+            parserStatus: "stale",
+            candidateCount: fileCandidates.length,
+          } : source),
+        };
+      });
       await refreshArtifacts();
-      setMessage("原始文件已替换；旧解析快照保留为 stale，已确认事实未被覆盖，相关下游内容已进入待复核。");
+      if (saved) setMessage("原始文件已替换。旧解析快照和已有事实已保留，相关内容需要复核。");
+      else setWorkbenchError("新原件已保存，但项目来源状态未能更新。请刷新后核对并重新解析。");
     } catch (error) {
       setWorkbenchError(error instanceof Error ? error.message : "文件替换失败。");
     } finally {
       setBusyFileId(undefined);
+      fileOperation.finish();
     }
   }
 
@@ -256,7 +263,7 @@ export function DocumentParsingWorkbench({ initialSourceId }: { initialSourceId?
     anchor.href = url;
     anchor.download = selectedFile.name;
     anchor.click();
-    URL.revokeObjectURL(url);
+    setTimeout(() => URL.revokeObjectURL(url), 0);
   }
 
   const activeSegment = selectedSegment || (document?.parserType === "excel" ? `sheet:${document.sheetNames?.[0] ?? ""}` : document?.parserType === "pdf" ? "page:1" : "");
@@ -291,7 +298,7 @@ export function DocumentParsingWorkbench({ initialSourceId }: { initialSourceId?
               const file = files.find((item) => item.fileId === source.fileId);
               const status = file?.parserStatus ?? source.parserStatus ?? "not-started";
               return (
-                <button key={source.id} onClick={() => selectSource(source.id)} className={`mb-1 w-full rounded-xl border p-3 text-left transition ${active ? "border-[#9fc4b4] bg-white shadow-sm" : "border-transparent hover:bg-white"}`}>
+                <button key={source.id} disabled={Boolean(busyFileId)} onClick={() => selectSource(source.id)} className={`mb-1 w-full rounded-xl border p-3 text-left transition ${active ? "border-[#9fc4b4] bg-white shadow-sm" : "border-transparent hover:bg-white"}`}>
                   <div className="flex items-start gap-2.5">
                     <span className={`grid size-8 shrink-0 place-items-center rounded-lg ${source.fileType === "XLSX" ? "bg-emerald-50 text-emerald-700" : "bg-slate-100 text-slate-600"}`}><SourceIcon type={source.fileType} /></span>
                     <div className="min-w-0 flex-1"><p className="truncate text-[11px] font-semibold text-[#344239]">{source.name}</p><p className="mt-1 text-[9px] text-[#85918a]">{source.kind === "historical" ? "历史资料" : "本期资料"} · r{file?.revision ?? 1}</p></div>
@@ -316,16 +323,17 @@ export function DocumentParsingWorkbench({ initialSourceId }: { initialSourceId?
 
         <main className="min-w-0 border-b border-[#e4e9e6] xl:border-b-0 xl:border-r">
           <div className="flex flex-wrap items-start justify-between gap-3 border-b border-[#e4e9e6] px-5 py-4">
-            <div><p className="text-sm font-semibold text-[#26342c]">{selectedSource?.name ?? "解析结果"}</p><p className="mt-1 text-[10px] text-[#7e8a83]">{selectedFile ? `SHA-256 ${selectedFile.checksum.slice(0, 12)}… · ${displaySize(selectedFile.size)}` : "请选择文件"}</p></div>
+            <div><p className="text-sm font-semibold text-[#26342c]">{selectedSource?.name ?? "解析结果"}</p><p className="mt-1 text-[10px] text-[#7e8a83]">{selectedFile ? `SHA-256 ${selectedFile.checksum.slice(0, 12)}… · ${formatFileSize(selectedFile.size)}` : "请选择文件"}</p></div>
             {selectedSource?.fileId ? (
               <div className="flex flex-wrap gap-2">
                 <button onClick={() => void downloadOriginal()} className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[#dce3df] px-2.5 text-[10px] font-semibold text-[#58675e]"><Download className="size-3.5" />原始文件</button>
-                <input ref={replaceInputRef} type="file" className="sr-only" aria-label="替换来源文件" accept=".xlsx,.xls,.docx,.pdf" onChange={(event) => { const file = event.target.files?.[0]; if (file) void replaceFile(file); event.target.value = ""; }} />
-                <button onClick={() => replaceInputRef.current?.click()} className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[#dce3df] px-2.5 text-[10px] font-semibold text-[#58675e]"><Replace className="size-3.5" />替换文件</button>
-                <button disabled={busyFileId === selectedSource.fileId} onClick={() => void runParse()} className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[#176b52] px-3 text-[10px] font-semibold text-white disabled:opacity-60">{busyFileId === selectedSource.fileId ? <LoaderCircle className="size-3.5 animate-spin" /> : document ? <RefreshCw className="size-3.5" /> : <FileSearch className="size-3.5" />}{document ? "重新解析" : "开始解析"}</button>
+                <input ref={replaceInputRef} type="file" disabled={Boolean(busyFileId) || saving} className="sr-only" aria-label="替换来源文件" accept={fileInputAccept(selectedSource.kind === "historical" ? ["pdf", "docx"] : MATERIAL_FILE_EXTENSIONS)} onChange={(event) => { const file = event.target.files?.[0]; if (file) void replaceFile(file); event.target.value = ""; }} />
+                <button disabled={Boolean(busyFileId) || saving} onClick={() => replaceInputRef.current?.click()} className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[#dce3df] px-2.5 text-[10px] font-semibold text-[#58675e] disabled:opacity-60"><Replace className="size-3.5" />替换文件</button>
+                <button disabled={Boolean(busyFileId) || saving} onClick={() => void runParse()} className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[#176b52] px-3 text-[10px] font-semibold text-white disabled:opacity-60">{busyFileId === selectedSource.fileId ? <LoaderCircle className="size-3.5 animate-spin" /> : document ? <RefreshCw className="size-3.5" /> : <FileSearch className="size-3.5" />}{document ? "重新解析" : "开始解析"}</button>
               </div>
             ) : null}
           </div>
+          {fileOperation.progress ? <div className="px-5"><FileProgress progress={fileOperation.progress} onCancel={fileOperation.cancel} /></div> : null}
           <div className="max-h-[720px] min-h-[540px] overflow-auto p-5">
             {!selectedSource ? <EmptyState title="尚无来源文件" detail="上传文件后可在此执行真实浏览器解析。" /> : null}
             {selectedSource && (!document || document.status === "pending" || document.status === "parsing") ? <EmptyState title={document?.status === "parsing" ? "正在解析" : "等待解析"} detail="原始文件仍是唯一证据源；解析前不会生成任何事实。" loading={document?.status === "parsing"} /> : null}

@@ -14,7 +14,9 @@ import {
   UploadCloud,
   X,
 } from "lucide-react";
-import { projectFileRepository } from "@/lib/project/repository";
+import { prepareProjectFileUpload, sourceForUploadedFile } from "@/lib/project/repository";
+import { fileInputAccept, fileLimitsLabel, formatFileSize, MATERIAL_FILE_EXTENSIONS, validateUploadMetadata } from "@/lib/parsing/security";
+import { FileProgress, useFileOperation } from "@/components/project/file-operation";
 import { useProjectData } from "@/components/project/project-data-provider";
 import { Notice } from "@/components/ui/notice";
 import { SectionCard } from "@/components/ui/section-card";
@@ -35,12 +37,13 @@ export function StepThree({ initialFactId, initialSourceId }: { initialFactId?: 
   const [intakeMode, setIntakeMode] = useState<IntakeMode>(null);
   const [selectedRequirementId, setSelectedRequirementId] = useState(dataRequirements[0]?.id ?? "");
   const effectiveRequirementId = selectedRequirementId;
-  const [selectedFile, setSelectedFile] = useState<{ file: File; name: string; size: string; fileType: "PDF" | "XLSX" | "DOCX" } | null>(null);
+  const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [supplementTitle, setSupplementTitle] = useState(project.projectKind === "sample" ? "节能改造项目说明" : "");
   const [supplementContent, setSupplementContent] = useState("");
   const [intakeError, setIntakeError] = useState("");
   const [parseSourceId, setParseSourceId] = useState(initialSourceId);
   const [intakeBusy, setIntakeBusy] = useState(false);
+  const upload = useFileOperation();
   const [openFact, setOpenFact] = useState<string | null>(initialFactId ?? "fact-energy-2025");
   const [factDrafts, setFactDrafts] = useState<Record<string, { value: string; unit: string; period: string; reportingBoundary: string }>>({});
   const tabs: Array<{ id: Tab; label: string; count: number }> = [
@@ -91,16 +94,14 @@ export function StepThree({ initialFactId, initialSourceId }: { initialFactId?: 
   }
 
   function handleIntakeFile(file: File) {
-    const extension = file.name.split(".").pop()?.toLowerCase();
-    const fileType = extension === "pdf" ? "PDF" : extension === "docx" ? "DOCX" : extension === "xlsx" || extension === "xls" ? "XLSX" : null;
-    if (!fileType) {
+    try {
+      validateUploadMetadata(file.name, file.type, file.size, MATERIAL_FILE_EXTENSIONS);
+      setSelectedFile(file);
+      setIntakeError("");
+    } catch (error) {
       setSelectedFile(null);
-      setIntakeError("仅支持 XLSX、XLS、PDF 或 DOCX 文件。");
-      return;
+      setIntakeError(error instanceof Error ? error.message : "无法读取所选文件。");
     }
-    const size = file.size >= 1024 * 1024 ? `${(file.size / 1024 / 1024).toFixed(1)} MB` : `${Math.max(1, Math.round(file.size / 1024))} KB`;
-    setSelectedFile({ file, name: file.name, size, fileType });
-    setIntakeError("");
   }
 
   async function submitIntake() {
@@ -118,28 +119,31 @@ export function StepThree({ initialFactId, initialSourceId }: { initialFactId?: 
       setIntakeError("请填写补充标题和资料内容。");
       return;
     }
-    const sourceId = `source-user-${crypto.randomUUID()}`;
-    const now = new Date();
-    let storedFileId: string | undefined;
+    setIntakeError("");
     setIntakeBusy(true);
     try {
-      const storedFile = intakeMode === "upload" && selectedFile ? await projectFileRepository.save(project.projectId, selectedFile.file) : null;
-      storedFileId = storedFile?.fileId;
-      const source = intakeMode === "upload" && selectedFile && storedFile ? {
-        id: sourceId,
-        materialId: requirement?.id,
-        name: selectedFile.name,
-        kind: "file" as const,
-        fileType: selectedFile.fileType,
-        fileId: storedFile.fileId,
-        mimeType: storedFile.mimeType,
-        fileStatus: "available" as const,
-        parserStatus: "not-started" as const,
-        size: selectedFile.size,
-        uploadedAt: now.toISOString().slice(0, 10),
-        uploadedBy: project.enterprise.reportingContact.name || "当前用户",
-        state: "已上传" as const,
-      } : {
+      if (intakeMode === "upload" && selectedFile) {
+        const options = upload.begin({ phase: "checking" });
+        if (!options) return;
+        const attachment = await prepareProjectFileUpload(project.projectId, selectedFile, options);
+        options.onProgress?.({ phase: "saving-file" });
+        const saved = await saveProject(3, "保存资料文件", (current) => ({
+          ...current,
+          sources: [...current.sources, sourceForUploadedFile(attachment, current.enterprise.reportingContact.name, "file", requirement?.id)],
+          dataRequirements: current.dataRequirements.map((item) => item.id === requirement?.id
+            ? { ...item, collectionMethod: "文件上传", state: "待确认", reviewStatus: "待复核" }
+            : item),
+        }), { attachment });
+        if (saved) {
+          resetIntake();
+          setMessage("已保存项目数据（含资料原件及来源记录），可在解析工作台开始解析。");
+        } else {
+          setIntakeError("资料文件和来源记录尚未保存，请查看保存提示后重试。");
+        }
+        return;
+      }
+      const sourceId = `source-user-${crypto.randomUUID()}`;
+      const source = {
         id: sourceId,
         materialId: requirement?.id,
         name: supplementTitle.trim(),
@@ -147,11 +151,11 @@ export function StepThree({ initialFactId, initialSourceId }: { initialFactId?: 
         fileType: "表单" as const,
         fileStatus: "metadata-only" as const,
         size: `${supplementContent.trim().length} 字`,
-        uploadedAt: now.toISOString().slice(0, 10),
+        uploadedAt: new Date().toISOString().slice(0, 10),
         uploadedBy: project.enterprise.reportingContact.name || "当前用户",
         state: "已上传" as const,
       };
-      const onlineResource = intakeMode === "online" ? [{
+      const onlineResource = [{
         id: `resource-${sourceId}`,
         chapterIds: [],
         kind: requirement?.type === "案例" ? "案例" as const : requirement?.type === "制度文件" ? "制度" as const : "定性资料" as const,
@@ -160,24 +164,20 @@ export function StepThree({ initialFactId, initialSourceId }: { initialFactId?: 
         confirmed: false,
         sourceReferences: [{ id: `ref-${sourceId}`, sourceId, fileName: `${supplementTitle.trim()}.表单`, locator: "在线补充表单", excerpt: supplementContent.trim().slice(0, 160) }],
         revision: 1,
-      }] : [];
+      }];
       const next = {
         ...project,
         sources: [...project.sources, source],
         resources: [...project.resources, ...onlineResource],
-        dataRequirements: project.dataRequirements.map((item) => item.id === requirement?.id ? { ...item, collectionMethod: intakeMode === "online" ? "在线补充" as const : "文件上传" as const, state: "待确认" as const, reviewStatus: "待复核" as const } : item),
+        dataRequirements: project.dataRequirements.map((item) => item.id === requirement?.id ? { ...item, collectionMethod: "在线补充" as const, state: "待确认" as const, reviewStatus: "待复核" as const } : item),
       };
-      if (!await saveProject(3, intakeMode === "upload" ? "保存资料文件" : "保存在线补充", next)) {
-        if (storedFileId) await projectFileRepository.delete(project.projectId, storedFileId).catch(() => undefined);
-        return;
-      }
-      resetIntake();
+      if (await saveProject(3, "保存在线补充", next)) resetIntake();
     } catch (error) {
       const message = error instanceof Error ? error.message : "来源记录保存失败。";
       setIntakeError(message);
       setMessage(message);
-      if (storedFileId) await projectFileRepository.delete(project.projectId, storedFileId).catch(() => undefined);
     } finally {
+      upload.finish();
       setIntakeBusy(false);
     }
   }
@@ -310,21 +310,30 @@ export function StepThree({ initialFactId, initialSourceId }: { initialFactId?: 
             <div className="space-y-5 p-6">
               <div>
                 <label htmlFor="requirement-select" className="mb-2 block text-[11px] font-semibold text-[#3a4740]">关联资料项</label>
-                <select id="requirement-select" value={effectiveRequirementId} onChange={(event) => setSelectedRequirementId(event.target.value)} className="h-10 w-full rounded-lg border border-[#dce3df] bg-white px-3 text-xs outline-none focus:border-[#78a28f]">
+                <select id="requirement-select" disabled={intakeBusy} value={effectiveRequirementId} onChange={(event) => setSelectedRequirementId(event.target.value)} className="h-10 w-full rounded-lg border border-[#dce3df] bg-white px-3 text-xs outline-none focus:border-[#78a28f]">
                   <option value="">暂不关联资料项</option>
                   {dataRequirements.map((item) => <option key={item.id} value={item.id}>{item.itemName}</option>)}
                 </select>
               </div>
               {intakeMode === "upload" ? (
                 <>
-                  <div className="rounded-xl border border-dashed border-[#9db8ab] bg-[#f5faf7] px-6 py-10 text-center">
+                  <div className="rounded-xl border border-dashed border-[#9db8ab] bg-[#f5faf7] px-6 py-10 text-center" onDragOver={(event) => event.preventDefault()} onDrop={(event) => {
+                    event.preventDefault();
+                    if (intakeBusy) return;
+                    const file = event.dataTransfer.files[0];
+                    if (event.dataTransfer.files.length > 1) {
+                      setSelectedFile(null);
+                      setIntakeError("每次请选择一个资料文件。");
+                    } else if (file) handleIntakeFile(file);
+                  }}>
                     <span className="mx-auto grid size-11 place-items-center rounded-xl bg-white text-[#176b52] shadow-sm"><UploadCloud className="size-5" /></span>
                     <p className="mt-4 text-xs font-semibold text-[#34423a]">拖拽文件至此，或点击选择</p>
-                    <p className="mt-1.5 text-[10px] leading-4 text-[#849089]">支持 XLSX、XLS、PDF、DOCX；可直接沿用企业现有 Excel 模板</p>
-                    <label className="mt-4 inline-flex h-8 cursor-pointer items-center rounded-lg border border-[#d4ded9] bg-white px-3 text-[10px] font-semibold text-[#526159]">选择文件<input type="file" aria-label="选择资料文件" accept=".xlsx,.xls,.pdf,.docx" className="sr-only" onChange={(event) => { const file = event.target.files?.[0]; if (file) handleIntakeFile(file); event.target.value = ""; }} /></label>
-                    {selectedFile ? <p className="mt-3 text-[10px] font-semibold text-[#176b52]">已选择：{selectedFile.name} · {selectedFile.size}</p> : null}
+                    <p className="mt-1.5 text-[10px] leading-4 text-[#849089]">{fileLimitsLabel(MATERIAL_FILE_EXTENSIONS)}</p>
+                    <label className="mt-4 inline-flex h-8 cursor-pointer items-center rounded-lg border border-[#d4ded9] bg-white px-3 text-[10px] font-semibold text-[#526159]">选择文件<input type="file" disabled={intakeBusy} aria-label="选择资料文件" accept={fileInputAccept(MATERIAL_FILE_EXTENSIONS)} className="sr-only" onChange={(event) => { const file = event.target.files?.[0]; if (file) handleIntakeFile(file); event.target.value = ""; }} /></label>
+                    {selectedFile ? <p className="mt-3 text-[10px] font-semibold text-[#176b52]">已选择：{selectedFile.name} · {formatFileSize(selectedFile.size)}</p> : null}
                   </div>
-                  <Notice tone="info">提交后文件保持“待解析”；只有真实 Parser 成功运行后才生成单元格、页码及候选，且候选不会自动入库。</Notice>
+                  {upload.progress ? <FileProgress progress={upload.progress} /> : null}
+                  <Notice tone="info">原件和来源记录先保存，之后可在解析工作台处理；解析失败时仍可下载原件。</Notice>
                 </>
               ) : (
                 <>

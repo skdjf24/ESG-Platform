@@ -26,7 +26,7 @@ export function transactionDone(transaction: IDBTransaction): Promise<void> {
   return new Promise((resolve, reject) => {
     transaction.oncomplete = () => resolve();
     transaction.onabort = () => reject(transaction.error ?? new Error("IndexedDB 事务已中止"));
-    transaction.onerror = () => reject(transaction.error ?? new Error("IndexedDB 事务失败"));
+    transaction.onerror = (event) => reject((event.target as IDBRequest | null)?.error ?? transaction.error ?? new Error("IndexedDB 事务失败"));
   });
 }
 
@@ -81,7 +81,7 @@ export function openProjectDatabase(): Promise<IDBDatabase> {
 
 export async function storageEstimate() {
   if (typeof navigator === "undefined" || !navigator.storage?.estimate) return { usage: undefined, quota: undefined, available: undefined };
-  const estimate = await navigator.storage.estimate();
+  const estimate = await navigator.storage.estimate().catch((): StorageEstimate => ({}));
   const usage = estimate.usage;
   const quota = estimate.quota;
   return { usage, quota, available: typeof usage === "number" && typeof quota === "number" ? Math.max(0, quota - usage) : undefined };
