@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { esgTopics } from "@/lib/data/mock-data";
 import { normalizeProjectData } from "@/lib/project/repository";
 import { createBlankProjectData, createSampleProjectData } from "@/lib/project/seed";
 import { synchronizeProjectData } from "@/lib/project/synchronize";
@@ -98,17 +97,17 @@ test("an excluded topic used downstream is still detached and reviewed", () => {
 
 test("an unused topic does not invalidate an unrelated confirmation and the preset can be re-added without scores", () => {
   const before = createBlankProjectData("restore-preset");
-  before.materiality.includedTopicIds = ["topic-climate"];
+  const energy = before.topics.find(({ name }) => name === "能源利用")!;
+  before.materiality.includedTopicIds = [before.topics[0].id];
   before.materiality.confirmed = true;
-  const { project: after } = synchronizeProjectData(before, before, 2, "topic-energy");
+  const { project: after } = synchronizeProjectData(before, before, 2, energy.id);
   assert.deepEqual(after.materiality, before.materiality);
-  const template = availableTopicPresets(after.topics).find(({ id }) => id === "topic-energy")!;
-  assert.equal(esgTopics.find(({ id }) => id === template.id)?.financialScore, 4.2);
+  const template = availableTopicPresets(after.topics).find(({ id }) => id === energy.id)!;
   const restored = unscoredPresetTopic(template);
   assert.equal(restored.financialScore, 0);
   assert.equal(restored.impactScore, 0);
   assert.equal(restored.confirmed, false);
-  assert.equal(restored.origin, "通用候选");
+  assert.equal(restored.origin, "交易所标准议题");
   assert.ok(!availableTopicPresets([...after.topics, restored]).some(({ id }) => id === restored.id));
   assert.ok(!availableTopicPresets([...after.topics, { ...restored, id: "user-energy" }]).some(({ id }) => id === restored.id));
 });

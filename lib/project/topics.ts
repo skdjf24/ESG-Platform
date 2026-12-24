@@ -1,14 +1,56 @@
-import { esgTopics } from "@/lib/data/mock-data";
+import { standardEsgTopics, type StandardEsgTopic } from "@/lib/data/standard-esg-topics";
 import type { EsgTopic } from "@/lib/types/esg";
 import type { ReportProjectData } from "@/lib/types/project-data";
 
-export function unscoredPresetTopic({ id, name, category }: EsgTopic): EsgTopic {
-  return { id, name, category, origin: "通用候选", financialScore: 0, impactScore: 0, confirmed: false };
+export function unscoredPresetTopic({ id, name, category, origin }: StandardEsgTopic): EsgTopic {
+  return { id, name, category, origin, financialScore: 0, impactScore: 0, confirmed: false };
 }
 
-export function availableTopicPresets(topics: EsgTopic[]) {
-  return esgTopics.filter((preset) => !topics.some((topic) =>
-    topic.id === preset.id || topic.name.trim().toLowerCase() === preset.name.toLowerCase()));
+export function topicNameKey(name: string) {
+  return name.normalize("NFKC").replace(/\s+/g, "").toLowerCase();
+}
+
+export function availableTopicPresets(topics: readonly EsgTopic[]) {
+  const ids = new Set(topics.map((topic) => topic.id));
+  const names = new Set(topics.map((topic) => topicNameKey(topic.name)));
+  return standardEsgTopics.filter((preset) => !ids.has(preset.id) && !names.has(topicNameKey(preset.name)));
+}
+
+export function describeTopicSupplement(topics: readonly EsgTopic[]) {
+  const existing = topics.map((topic) => ({ topic, name: topicNameKey(topic.name) }));
+  return availableTopicPresets(topics).map((preset) => {
+    const name = topicNameKey(preset.name);
+    const aliases = new Set(preset.relatedLegacyNames?.map(topicNameKey));
+    const similarTopics = existing.filter((item) => aliases.has(item.name) || (
+      item.topic.category === preset.category && item.name.length >= 2
+      && (item.name.includes(name) || name.includes(item.name))
+    )).map((item) => item.topic);
+    return { preset, similarTopics };
+  });
+}
+
+export function addPresetTopics(project: ReportProjectData, presetIds: readonly string[], includeInAssessment: boolean): ReportProjectData {
+  const selected = new Set(presetIds);
+  const additions = availableTopicPresets(project.topics).filter((preset) => selected.has(preset.id)).map(unscoredPresetTopic);
+  if (!additions.length) return project;
+  const { materiality } = project;
+  return {
+    ...project,
+    topics: [...project.topics, ...additions],
+    materiality: includeInAssessment ? {
+      ...materiality,
+      includedTopicIds: [...new Set([...materiality.includedTopicIds, ...additions.map((topic) => topic.id)])],
+      confirmed: false,
+      confirmedAt: undefined,
+      reviewStatus: materiality.confirmed ? "待复核" : materiality.reviewStatus,
+    } : materiality,
+  };
+}
+
+export function topicOriginLabel(topic: EsgTopic) {
+  const preset = standardEsgTopics.find((item) => item.id === topic.id);
+  return preset && (preset.name !== topic.name || preset.category !== topic.category)
+    ? `${topic.origin}（已调整）` : topic.origin;
 }
 
 export function describeTopicRemoval(project: ReportProjectData, id: string, savedProject: ReportProjectData) {

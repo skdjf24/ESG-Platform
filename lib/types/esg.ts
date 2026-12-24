@@ -75,7 +75,8 @@ export interface EsgTopic {
   id: string;
   category: EsgCategory;
   name: string;
-  origin: "披露框架" | "历史报告" | "用户新增" | "通用候选";
+  // Older projects can retain the origin of a previously supplied topic.
+  origin: "披露框架" | "历史报告" | "用户新增" | "通用候选" | "交易所标准议题" | "平台补充议题";
   financialScore: number;
   impactScore: number;
   confirmed: boolean;

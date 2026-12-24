@@ -25,7 +25,7 @@ import { SectionCard } from "@/components/ui/section-card";
 import { StatusBadge } from "@/components/ui/status-badge";
 import { StepFooter } from "@/components/workbench/step-footer";
 import { StepPageHeader } from "@/components/workbench/step-page-header";
-import { availableTopicPresets, describeTopicRemoval, unscoredPresetTopic } from "@/lib/project/topics";
+import { addPresetTopics, availableTopicPresets, describeTopicRemoval, describeTopicSupplement, topicNameKey, topicOriginLabel } from "@/lib/project/topics";
 
 type Filter = "全部" | EsgCategory;
 type Method = "综合评估" | "管理层评估" | "利益相关方问卷";
@@ -63,13 +63,16 @@ export function StepTwo() {
   const [presetId, setPresetId] = useState("");
   const [removeTopicId, setRemoveTopicId] = useState<string>();
   const [deleteFailed, setDeleteFailed] = useState(false);
+  const [supplementOpen, setSupplementOpen] = useState(false);
+  const [supplementFailed, setSupplementFailed] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
   const method = project.materiality.method;
   const includedIds = new Set(project.materiality.includedTopicIds);
   const confirmed = project.materiality.confirmed;
   const needsReview = project.materiality.reviewStatus === "待复核";
   const removal = removeTopicId ? describeTopicRemoval(project, removeTopicId, savedProject) : undefined;
-  const presets = topicEditor && !topicEditor.id ? availableTopicPresets(topics) : [];
+  const missingPresets = useMemo(() => availableTopicPresets(topics), [topics]);
+  const presets = topicEditor && !topicEditor.id ? missingPresets : [];
 
   const filteredTopics = useMemo(
     () => topics.filter((topic) => (filter === "全部" || topic.category === filter) && topic.name.includes(query.trim())),
@@ -108,7 +111,7 @@ export function StepTwo() {
       setTopicError("请填写议题名称。");
       return;
     }
-    if (topics.some((item) => item.id !== topicEditor.id && item.name.trim().toLowerCase() === name.toLowerCase())) {
+    if (topics.some((item) => item.id !== topicEditor.id && topicNameKey(item.name) === topicNameKey(name))) {
       setTopicError("议题名称已存在，请避免重复。");
       return;
     }
@@ -149,7 +152,7 @@ export function StepTwo() {
     const preset = presets.find((item) => item.id === presetId);
     if (!preset || saving) return;
     setTopicError("");
-    const added = await saveProject(2, "添加预设议题", { ...project, topics: [...topics, unscoredPresetTopic(preset)] });
+    const added = await saveProject(2, "添加预设议题", (current) => addPresetTopics(current, [preset.id], false));
     if (!added) {
       setTopicError("添加未保存，请查看项目提示后重试。");
       return;
@@ -158,6 +161,20 @@ export function StepTwo() {
     setFilter("全部");
     setQuery("");
     setMessage(`已将“${preset.name}”添加到议题池。勾选后可参与评估。`);
+  }
+
+  async function supplementTopics(ids: string[]) {
+    if (saving || !ids.length) return;
+    setSupplementFailed(false);
+    const added = await saveProject(2, "补齐标准议题", (current) => addPresetTopics(current, ids, true));
+    if (!added) {
+      setSupplementFailed(true);
+      return;
+    }
+    setSupplementOpen(false);
+    setFilter("全部");
+    setQuery("");
+    setMessage(`已补齐 ${ids.length} 项议题并纳入评估。原评分已保留，请为新增议题评分后重新确认。`);
   }
 
   async function deleteTopic() {
@@ -240,7 +257,14 @@ export function StepTwo() {
         <SectionCard
           title="议题池与议题调整"
           description={`当前纳入 ${assessedTopics.length} 项议题，可根据本年度经营与利益相关方关注进行调整`}
-          action={<button disabled={!ready || saving} onClick={() => openTopicEditor()} className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[#edf5f1] px-3 text-[11px] font-semibold text-[#176b52] hover:bg-[#e3f0ea] disabled:opacity-50"><Plus className="size-3.5" />新增议题</button>}
+          action={
+            <div className="flex flex-wrap gap-2">
+              {ready && missingPresets.length ? (
+                <button type="button" disabled={saving} onClick={() => { setSupplementFailed(false); setSupplementOpen(true); }} className="inline-flex h-8 items-center gap-1.5 whitespace-nowrap rounded-lg border border-[#dce3df] bg-white px-3 text-[11px] font-semibold text-[#176b52] hover:bg-[#f2f7f4] disabled:opacity-50"><ClipboardCheck className="size-3.5" />补齐标准议题</button>
+              ) : null}
+              <button type="button" disabled={!ready || saving} onClick={() => openTopicEditor()} className="inline-flex h-8 items-center gap-1.5 whitespace-nowrap rounded-lg bg-[#edf5f1] px-3 text-[11px] font-semibold text-[#176b52] hover:bg-[#e3f0ea] disabled:opacity-50"><Plus className="size-3.5" />新增议题</button>
+            </div>
+          }
           flush
         >
           <div className="flex flex-col gap-3 border-b border-[#edf0ee] px-5 py-4 sm:flex-row sm:items-center sm:justify-between sm:px-6">
@@ -248,6 +272,7 @@ export function StepTwo() {
               {(["全部", "E", "S", "G"] as Filter[]).map((item) => (
                 <button
                   key={item}
+                  aria-pressed={filter === item}
                   onClick={() => setFilter(item)}
                   className={`h-8 rounded-lg px-3 text-[11px] font-semibold transition ${filter === item ? "bg-[#183d30] text-white" : "bg-[#f3f6f4] text-[#647169] hover:bg-[#e9eeeb]"}`}
                 >
@@ -277,7 +302,7 @@ export function StepTwo() {
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="text-xs font-semibold text-[#26342c]">{topic.name}</span>
-                      <span className="text-[9px] text-[#929b96]">来源：{topic.origin}</span>
+                      <span className="text-[9px] text-[#929b96]">来源：{topicOriginLabel(topic)}</span>
                     </div>
                     <div className="mt-1 text-[10px] text-[#85908a]">{style.label}类议题 · {active ? "已纳入本次评估" : "暂不纳入"}</div>
                   </div>
@@ -353,7 +378,7 @@ export function StepTwo() {
                     <td className="px-4 py-3.5"><ScoreMeter value={topic.financialScore} label={`${topic.name}财务重要性`} onChange={(value) => updateScore(topic.id, "financialScore", value)} /></td>
                     <td className="px-4 py-3.5"><ScoreMeter value={topic.impactScore} label={`${topic.name}影响重要性`} onChange={(value) => updateScore(topic.id, "impactScore", value)} /></td>
                     <td className="px-4 py-3.5"><button className="inline-flex items-center gap-1 text-[#287258] hover:underline">查看依据<ArrowUpRight className="size-3" /></button></td>
-                    <td className="px-5 py-3.5">{topic.financialScore === 0 || topic.impactScore === 0 ? <StatusBadge tone="amber">待评分</StatusBadge> : topic.confirmed ? <StatusBadge tone="green">已评分</StatusBadge> : <StatusBadge tone="amber">待复核</StatusBadge>}</td>
+                    <td className="px-5 py-3.5">{topic.financialScore === 0 || topic.impactScore === 0 ? <StatusBadge tone="amber">待评分</StatusBadge> : confirmed ? <StatusBadge tone="green">已评分</StatusBadge> : <StatusBadge tone="amber">待复核</StatusBadge>}</td>
                   </tr>
                 );
               })}
@@ -406,7 +431,7 @@ export function StepTwo() {
           <div className="mt-4 rounded-xl border border-amber-200 bg-amber-50 p-3.5 text-[10px] leading-5 text-amber-800">
             <div className="flex items-center gap-2 font-semibold"><Sparkles className="size-3.5" />结果说明</div>
             <p className="mt-1">排序基于已录入评分，仅供整理参考，不代表系统自动作出重要性判断。</p>
-            {needsReview ? <p className="mt-1 font-semibold">议题已移除，请核对当前评估范围和评分后重新确认。</p> : null}
+            {needsReview ? <p className="mt-1 font-semibold">评估范围已调整，请核对议题和评分后重新确认。</p> : null}
           </div>
           <label className="mt-4 flex items-start gap-2.5 rounded-lg border border-[#e2e7e4] p-3 text-[10px] leading-5 text-[#59675f]">
             <input type="checkbox" checked={confirmed} disabled={!canConfirm} onChange={(event) => confirmAssessment(event.target.checked)} className="mt-1 size-3.5 accent-[#176b52]" />
@@ -424,6 +449,9 @@ export function StepTwo() {
 
       <StepFooter currentStep={2} />
 
+      {supplementOpen ? (
+        <TopicSupplementDialog entries={describeTopicSupplement(topics)} saving={saving} error={supplementFailed ? message : ""} onCancel={() => setSupplementOpen(false)} onConfirm={(ids) => void supplementTopics(ids)} />
+      ) : null}
       {topicEditor && !removal ? (
         <div className="fixed inset-0 z-[60] grid place-items-center bg-[#10241c]/40 p-4" role="dialog" aria-modal="true" aria-labelledby="topic-editor-title" onMouseDown={(event) => !saving && event.target === event.currentTarget && setTopicEditor(null)}>
           <div className="w-full max-w-md rounded-2xl bg-white shadow-2xl">
@@ -466,6 +494,65 @@ export function StepTwo() {
       ) : null}
       {removal ? <TopicRemovalDialog removal={removal} saving={saving} error={deleteFailed ? message : ""} onCancel={() => setRemoveTopicId(undefined)} onConfirm={() => void deleteTopic()} /> : null}
     </>
+  );
+}
+
+function TopicSupplementDialog({ entries, saving, error, onCancel, onConfirm }: {
+  entries: ReturnType<typeof describeTopicSupplement>;
+  saving: boolean;
+  error: string;
+  onCancel: () => void;
+  onConfirm: (ids: string[]) => void;
+}) {
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const [selected, setSelected] = useState(() => new Set(entries.filter(({ similarTopics }) => !similarTopics.length).map(({ preset }) => preset.id)));
+  const selectedIds = entries.filter(({ preset }) => selected.has(preset.id)).map(({ preset }) => preset.id);
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    dialog?.showModal();
+    return () => dialog?.close();
+  }, []);
+
+  return (
+    <dialog ref={dialogRef} aria-labelledby="topic-supplement-title" aria-describedby="topic-supplement-description" onCancel={(event) => { event.preventDefault(); if (!saving) onCancel(); }} className="m-auto max-h-[calc(100dvh_-_2rem)] w-[calc(100%_-_2rem)] max-w-3xl overflow-y-auto rounded-2xl bg-white p-0 text-[#26352d] shadow-2xl backdrop:bg-[#10241c]/45">
+      <div className="p-5 sm:p-6">
+        <h2 id="topic-supplement-title" className="text-base font-semibold">补齐标准议题</h2>
+        <p id="topic-supplement-description" className="mt-2 text-xs leading-5 text-[#536159]">下表列出待新增议题。请核对相近的现有议题，决定是否另行添加。所选议题将纳入本次评估，原评分保留，补齐后需重新确认。</p>
+        <div className="scrollbar-subtle mt-4 max-h-[45dvh] overflow-auto rounded-lg border border-[#e5e9e7]" role="region" aria-label="待新增议题" tabIndex={0}>
+          <table className="workbench-data-table">
+            <thead className="sticky top-0 bg-[#f5f8f6] text-[#536159]">
+              <tr><th className="px-3 py-2.5">纳入</th><th className="px-3 py-2.5">类别</th><th className="px-3 py-2.5">议题</th><th className="px-3 py-2.5">来源</th><th className="px-3 py-2.5">相近的现有议题</th></tr>
+            </thead>
+            <tbody className="divide-y divide-[#edf0ee]">
+              {entries.map(({ preset, similarTopics }) => (
+                <tr key={preset.id} className={similarTopics.length ? "bg-amber-50/60" : ""}>
+                  <td className="px-3 py-2.5">
+                    <input aria-label={`补齐${preset.name}`} type="checkbox" disabled={saving} checked={selected.has(preset.id)} onChange={(event) => {
+                      const checked = event.target.checked;
+                      setSelected((current) => {
+                        const next = new Set(current);
+                        if (checked) next.add(preset.id);
+                        else next.delete(preset.id);
+                        return next;
+                      });
+                    }} className="block size-4 accent-[#176b52]" />
+                  </td>
+                  <td className="px-3 py-2.5">{preset.category}</td>
+                  <td className="px-3 py-2.5 font-medium">{preset.name}</td>
+                  <td className="px-3 py-2.5 text-[#62746a]">{preset.origin}</td>
+                  <td className="px-3 py-2.5 text-amber-800">{similarTopics.length ? similarTopics.map((topic) => topic.name).join("、") : "—"}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+        {error ? <p role="alert" className="mt-3 rounded-lg bg-rose-50 p-3 text-xs text-rose-800">{error}</p> : null}
+        <div className="mt-5 flex justify-end gap-2">
+          <button type="button" disabled={saving} onClick={onCancel} className="h-9 rounded-lg border border-[#dce3df] px-4 text-xs font-semibold text-[#5b6861] disabled:opacity-50">取消</button>
+          <button type="button" disabled={saving || selectedIds.length === 0} onClick={() => onConfirm(selectedIds)} className="h-9 rounded-lg bg-[#176b52] px-4 text-xs font-semibold text-white hover:bg-[#105c46] disabled:opacity-50">{saving ? "正在保存…" : `确认补齐 ${selectedIds.length} 项`}</button>
+        </div>
+      </div>
+    </dialog>
   );
 }
 
