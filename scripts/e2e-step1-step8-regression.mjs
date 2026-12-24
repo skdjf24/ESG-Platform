@@ -251,7 +251,7 @@ async function main() {
   const industryEditable = `${industryAfter.enterprise.industryCode}:${industryAfter.enterprise.industryName}` !== industryBefore;
   record(industryEditable, "STEP1-INDUSTRY-EDIT", "行业分类可编辑并可进入保存流程");
   await page.getByLabel("选择历史报告文件").setInputFiles({ name: "E2E-历史报告-明确模拟.pdf", mimeType: "application/pdf", buffer: Buffer.from("E2E mock PDF metadata only") });
-  await page.getByText(/历史报告文件已保存到本地文件仓库/).waitFor({ timeout: 12_000 });
+  await page.getByText(/历史报告原件和来源记录已保存/).waitFor({ timeout: 12_000 });
   project = await waitForStored(page, (value) => value.sources.some((item) => item.name === "E2E-历史报告-明确模拟.pdf"));
   const uploadedHistory = project.sources.find((item) => item.name === "E2E-历史报告-明确模拟.pdf");
   const historyUploadWorks = project.sources.length === initialSourceCount + 1 && uploadedHistory?.kind === "historical" && uploadedHistory.state === "已上传";
@@ -330,7 +330,7 @@ async function main() {
 
   const sourceCountBefore = project.sources.length;
   await page.getByRole("button", { name: /上传资料/ }).click();
-  record(await page.getByText(/文件保存到本地，可在解析工作台查阅原文/).isVisible(), "STEP3-UPLOAD-STORAGE-LABEL", "文件收集明确标记真实本地存储和待解析边界");
+  record(await page.getByText(/原件和来源记录先保存，之后可在解析工作台处理/).isVisible(), "STEP3-UPLOAD-STORAGE-LABEL", "文件收集明确标记原件保存和后续解析");
   record(await page.locator("#requirement-select").inputValue() === project.dataRequirements[0]?.id, "STEP3-TASK-DEFAULT", "资料项加载后默认关联有效任务");
   await page.getByLabel("选择资料文件").setInputFiles({ name: "E2E-能源资料-明确模拟.xlsx", mimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", buffer: Buffer.from("E2E mock spreadsheet metadata only") });
   await page.getByRole("button", { name: "保存来源记录" }).click();
@@ -511,6 +511,7 @@ async function main() {
   fs.writeFileSync(path.join(evidenceDir, "e2e-results.json"), `${JSON.stringify(summary, null, 2)}\n`);
   await browser.close();
   console.log(`SUMMARY pass=${summary.totals.pass} fail=${summary.totals.fail} findings=${summary.totals.findings}`);
+  if (summary.totals.fail) process.exitCode = 1;
 }
 
 main().catch((error) => {

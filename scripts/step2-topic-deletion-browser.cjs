@@ -108,13 +108,14 @@ async function main() {
     const pdf = await PDFDocument.create();
     pdf.addPage();
     await page.getByLabel("选择历史报告文件").setInputFiles({ name: "议题删除验收样本.pdf", mimeType: "application/pdf", buffer: Buffer.from(await pdf.save()) });
-    await page.getByText(/历史报告文件已保存到本地文件仓库/).waitFor();
+    await page.getByText(/历史报告原件和来源记录已保存/).waitFor();
     const legacy = await readProject(page, sampleId);
     const uploadedFiles = await readProjectFiles(page, sampleId);
     delete legacy.projectKind;
     await writeProject(page, legacy, sampleId);
     await openStep(page, sampleId, 2);
     const energy = legacy.topics.find(({ id }) => id === "topic-energy");
+    const energyPreset = otherBefore.topics.find(({ name }) => name === "能源利用");
     check(otherId !== sampleId && uploadedFiles.length === 1 && legacy.materiality.confirmed && legacy.facts.length > 0
       && await page.getByRole("button", { name: `编辑${energy.name}`, exact: true }).isVisible(), "LEGACY-READY", "历史格式项目有已确认评分、资料、正文和独立上传文件");
 
@@ -198,7 +199,7 @@ async function main() {
       && isDeepStrictEqual(content(removed), content(beforePreset))
       && isDeepStrictEqual(await readProjectFiles(page, sampleId), uploadedFiles), "PRESERVE-EVIDENCE", "正文、引用、原始上传文件、资料、事实和图表均保留");
     check(isDeepStrictEqual(await readProject(page, otherId), otherBefore)
-      && otherBefore.topics.some(({ id }) => id === energy.id), "PROJECT-ISOLATION", "另一企业项目的完整存档与预设议题未受影响");
+      && Boolean(energyPreset), "PROJECT-ISOLATION", "另一企业项目的完整存档与标准议题未受影响");
 
     await openStep(page, sampleId, 4);
     check(!await page.getByText("披露要求矩阵", { exact: true }).count()
@@ -214,32 +215,32 @@ async function main() {
     check(!await pool.getByRole("button", { name: `编辑${energy.name}`, exact: true }).count()
       && await result.getByText("待复核", { exact: true }).isVisible(), "PRESET-REFRESH", "切到 Step 4 再回 Step 2 后移除和待复核状态保持");
     await page.getByRole("button", { name: "新增议题", exact: true }).click();
-    await page.getByLabel("从预设添加", { exact: true }).selectOption(energy.id);
+    await page.getByLabel("从预设添加", { exact: true }).selectOption(energyPreset.id);
     await page.getByRole("button", { name: "添加预设议题", exact: true }).click();
     await page.getByRole("dialog", { name: "新增议题" }).waitFor({ state: "hidden" });
     await openStep(page, sampleId, 2);
     const restored = await readProject(page, sampleId);
-    const restoredEnergy = restored.topics.find(({ id }) => id === energy.id);
-    check(await pool.getByRole("button", { name: `纳入${energy.name}`, exact: true }).isVisible()
+    const restoredEnergy = restored.topics.find(({ id }) => id === energyPreset.id);
+    check(await pool.getByRole("button", { name: `纳入${energyPreset.name}`, exact: true }).isVisible()
       && restoredEnergy?.financialScore === 0 && restoredEnergy.impactScore === 0 && restoredEnergy.confirmed === false
       && !restored.reportSections.find(({ id }) => id === "section-4-2").topics.includes(energy.name)
-      && restored.impacts.some(({ id }) => id === energyRecord.id), "RESTORE-PRESET", "可从原模板重新添加，刷新后仍在池内，旧评分、确认及关联须重新填写或建立");
+      && restored.impacts.some(({ id }) => id === energyRecord.id), "RESTORE-PRESET", "可添加相近的标准模板，刷新后仍在池内，旧评分、确认及关联保留在历史记录");
 
     await page.getByRole("button", { name: "确认评估结果", exact: true }).click();
     const reviewed = await saveDraft(page, sampleId);
     check(reviewed.materiality.confirmed && !reviewed.materiality.reviewStatus, "RECONFIRM-ASSESSMENT", "重新确认当前已评分范围后清除评估待复核");
     await openStep(page, sampleId, 4);
     await chapter.getByRole("button", { name: "编辑关联", exact: true }).click();
-    await chapter.getByRole("checkbox", { name: /能源管理/ }).check();
+    await chapter.getByRole("checkbox", { name: `${energyPreset.category} · ${energyPreset.name}`, exact: true }).check();
     await chapter.getByRole("button", { name: "确认议题关联", exact: true }).click();
     await chapter.getByRole("button", { name: "确认议题关联", exact: true }).waitFor({ state: "hidden" });
     const relinked = await readProject(page, sampleId);
-    check(relinked.reportSections.find(({ id }) => id === "section-4-2").topics.includes(energy.name)
+    check(relinked.reportSections.find(({ id }) => id === "section-4-2").topics.includes(energyPreset.name)
       && !relinked.reportSections.find(({ id }) => id === "section-4-2").topicReviewStatus, "STEP4-MANUAL-RELINK", "允许显式重建并确认章节议题关联");
 
     await openStep(page, otherId, 2);
     await page.setViewportSize({ width: 390, height: 844 });
-    const conflictDialog = await askDelete(page, energy.name);
+    const conflictDialog = await askDelete(page, energyPreset.name);
     check(await conflictDialog.getByRole("button", { name: "确认删除", exact: true }).isVisible(), "NARROW-DIALOG", "窄屏删除确认可操作");
     await page.screenshot({ path: path.join(outputDir, "confirm-narrow.png") });
     const second = await context.newPage();

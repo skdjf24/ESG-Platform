@@ -16,7 +16,7 @@ const sample = createSampleProjectData("p0-sample-2025");
 check("blank-identity", blank.projectKind === "blank" && blank.enterprise.name === "远山实业" && blank.report.title === "远山实业 ESG 报告" && blank.report.year === 2026);
 check("blank-profile", blank.enterprise.unifiedSocialCreditCode === "" && blank.enterprise.headquarters === "" && blank.enterprise.employeeCount === null && blank.enterprise.stockCode === "" && blank.enterprise.reportingContact.name === "");
 check("blank-boundary-framework", blank.boundary.items.length === 0 && blank.boundary.note === "" && blank.report.frameworks.length === 0);
-check("blank-topics", blank.topics.length > 0 && blank.topics.every((topic) => topic.origin === "通用候选" && topic.financialScore === 0 && topic.impactScore === 0 && !topic.confirmed) && !blank.materiality.confirmed);
+check("blank-topics", blank.topics.length === 21 && blank.topics.every((topic) => topic.financialScore === 0 && topic.impactScore === 0 && !topic.confirmed && blank.materiality.includedTopicIds.includes(topic.id)) && !blank.materiality.confirmed);
 check("blank-step3", blank.disclosureRequirements.length === 0 && blank.dataRequirements.length === 0 && blank.reportSections.every((section) => section.state === "待完善" && section.requirementCount === 0));
 check("blank-step4-6", blank.sources.length === 0 && blank.facts.length === 0 && blank.resources.length === 0 && blank.writing.chapters.every((chapter) => chapter.blocks.length === 0) && blank.presentation.observations.length === 0 && blank.presentation.charts.length === 0);
 check("blank-step7-8", blank.quality.runs.length === 0 && !blank.quality.fullCheck && blank.finalization.versions.length === 0 && blank.report.progress === 0 && blank.report.currentStep === 1);

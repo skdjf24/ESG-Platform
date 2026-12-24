@@ -87,7 +87,7 @@ export const historicalReports: UploadedSource[] = [
   },
 ];
 
-export const esgTopics: EsgTopic[] = [
+export const sampleEsgTopics: EsgTopic[] = [
   { id: "topic-climate", category: "E", name: "气候变化", origin: "披露框架", financialScore: 4.6, impactScore: 4.4, confirmed: true },
   { id: "topic-energy", category: "E", name: "能源管理", origin: "历史报告", financialScore: 4.2, impactScore: 4.5, confirmed: true },
   { id: "topic-water", category: "E", name: "水资源管理", origin: "披露框架", financialScore: 3.6, impactScore: 4.1, confirmed: true },

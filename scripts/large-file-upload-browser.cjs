@@ -271,6 +271,7 @@ async function run() {
     pass("XLSX_PARSE", "50 MB XLSX 在后台完成结构化解析");
 
     await page.goto(reportUrl + "1");
+    await page.locator('[aria-busy="false"]').first().waitFor({ state: "attached" });
     const sample = path.join(fixtureDir, "phase2-text.pdf");
     await page.evaluate(() => {
       Object.defineProperty(navigator.storage, "estimate", {

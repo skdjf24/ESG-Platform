@@ -2,11 +2,12 @@ import {
   dataRequirements,
   disclosureRequirements,
   enterprise,
-  esgTopics,
   historicalReports,
   reportProject,
   reportSections,
+  sampleEsgTopics,
 } from "@/lib/data/mock-data";
+import { standardEsgTopics } from "@/lib/data/standard-esg-topics";
 import type { ReportProjectData } from "@/lib/types/project-data";
 import { createBlankWritingDocument, createWritingDocument } from "@/lib/writing/document";
 import { createPresentationState } from "@/lib/presentation/state";
@@ -24,6 +25,7 @@ export function createBlankProjectData(projectId: string, options?: SeedOptions)
   const year = options?.year ?? new Date().getFullYear();
   const enterpriseName = options?.enterpriseName?.trim() ?? "";
   const writingDocument = createBlankWritingDocument(projectId);
+  const topics = standardEsgTopics.map(unscoredPresetTopic);
   return {
     schemaVersion: 2,
     workflowOrder: "collection-first",
@@ -61,8 +63,8 @@ export function createBlankProjectData(projectId: string, options?: SeedOptions)
       owner: "",
     },
     boundary: { items: [], note: "" },
-    topics: esgTopics.map(unscoredPresetTopic),
-    materiality: { method: "综合评估", includedTopicIds: esgTopics.map((topic) => topic.id), confirmed: false, revision: 1 },
+    topics,
+    materiality: { method: "综合评估", includedTopicIds: topics.map((topic) => topic.id), confirmed: false, revision: 1 },
     disclosureRequirements: [],
     reportSections: reportSections.map((section) => ({ ...structuredClone(section), description: "", topics: [],
       requirementCount: 0, state: "待完善" as const, revision: 1, sourceState: "active" as const })),
@@ -112,10 +114,10 @@ export function createSampleProjectData(projectId: string, options?: SeedOptions
     enterprise: enterpriseData,
     report: reportData,
     boundary,
-    topics: structuredClone(esgTopics),
+    topics: structuredClone(sampleEsgTopics),
     materiality: {
       method: "综合评估",
-      includedTopicIds: esgTopics.map((topic) => topic.id),
+      includedTopicIds: sampleEsgTopics.map((topic) => topic.id),
       confirmed: true,
       confirmedAt: seedTimestamp,
       revision: 1,
